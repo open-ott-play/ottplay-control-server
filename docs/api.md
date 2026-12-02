@@ -1257,6 +1257,29 @@ public discovery, pairing creation and claim/cancel; administrator listing and
 approval remain available only on their original routes. The same transport
 also supports device commands/results, notifications/media and runtime diagnostics.
 
+### Approval page
+
+The address a player shows the operator is a page, not a JSON route. A GET of the
+controller's base (`/` once the proxy has stripped its public prefix) returns an
+HTML form that asks for the eight-character code; without it that address
+answered `{"error":"not found"}`, so the instruction could not be followed.
+
+`POST <base>/approve` accepts `{"code":"ABCD2345"}` and approves the single
+pending pairing that displays that code. It needs **no credential**: the code is
+already on the player's screen, and approval runs exactly the same address, DNS
+and one-shot checks as `POST /api/pairings/approve`. Two safeguards bound it:
+
+- the request must carry an `Origin` header naming one of this controller's
+  configured public hosts (the discovery `public_url` and aliases), which a
+  browser cannot forge for another site; scheme is not compared because TLS ends
+  at the edge proxy;
+- approvals are rate limited per controller, independent of the pairing buckets.
+
+If two pending pairings happen to show the same code the page refuses with 409
+and asks for the administrator command instead. An unknown or expired code
+returns 404. The administrator routes below are unchanged and remain the way to
+approve a specific pairing, list pending requests, or approve with diagnostics.
+
 These routes return 404 unless the optional `discovery` configuration is present.
 The following configuration and response examples use illustrative addresses;
 replace them with your network domain, resolver and controller URL:
