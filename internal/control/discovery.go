@@ -50,6 +50,18 @@ func newDiscovery(c config.Discovery) *discovery {
 	return &discovery{publicURL: publicURL, publicAliases: aliases, lookup: func(ctx context.Context) ([]discoveredServer, time.Duration, error) { return discoverDNS(ctx, c) }}
 }
 
+// aliases lists every configured public address, newest first left as-is.
+func (d *discovery) aliases() []string {
+	values := make([]string, 0, len(d.publicAliases))
+	for address := range d.publicAliases {
+		if address != d.publicURL {
+			values = append(values, address)
+		}
+	}
+	sort.Strings(values)
+	return values
+}
+
 // Concurrent callers share one bounded lookup. Approval and redemption force a
 // fresh lookup, so a cached descriptor cannot silently authorize a new target.
 func (d *discovery) resolve(ctx context.Context, refresh bool) ([]discoveredServer, error) {

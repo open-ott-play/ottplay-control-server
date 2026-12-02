@@ -128,6 +128,7 @@ type Server struct {
 	pairTokens             map[string]string
 	pairRates              map[string]*bucket
 	publicRate, createRate bucket
+	approveRate            bucket
 	notificationStats      notificationCounters
 	homeAssistantStatus    func() homeassistant.Snapshot
 	televisions            televisionControl
@@ -356,6 +357,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimRight(r.URL.Path, "/")
+	// The address a player tells the operator to open is a page, not an API
+	// route. It is answered before CORS and credentials because a browser
+	// opening it sends neither.
+	if path == "" || path == "/approve" {
+		if path == "" {
+			s.serveApprovalPage(w, r)
+			return
+		}
+		s.serveApprovalCode(w, r)
+		return
+	}
 	if path == "/api/device-registry" || strings.HasPrefix(path, "/api/device-registry/") {
 		s.serveDeviceRegistry(w, r, path)
 		return
