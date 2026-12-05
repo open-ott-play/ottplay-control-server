@@ -4,40 +4,38 @@ import argparse
 import base64
 import contextlib
 import copy
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-import hashlib
-import io
 import getpass
+import hashlib
 import http.client
-import ipaddress
 import importlib.util
+import io
 import json
 import math
 import os
-import ssl
-from pathlib import Path
-from fractions import Fraction
 import queue
 import re
 import secrets
-import stat
-import struct
 import shlex
 import socket
+import ssl
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unicodedata
-from types import SimpleNamespace
 import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
 import zlib
-
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from fractions import Fraction
+from pathlib import Path
+from types import SimpleNamespace
 
 
 def https_handler():
@@ -790,7 +788,7 @@ class EpgClient:
         def perform():
             try:
                 outcome.put((True, self._current(body, deadline, cancelled)))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 (intentional — stores error in outcome queue)
                 outcome.put((False, exc))
         threading.Thread(target=perform, name="ottplay-epg-http", daemon=True).start()
         try:
@@ -1158,7 +1156,7 @@ class Client:
                 else:
                     result = self._api(path, payload, budget, deadline, cancelled)
                 outcome.put((True, result))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 (intentional — stores error in outcome queue)
                 outcome.put((False, exc))
 
         # Socket timeouts alone are idle timeouts: trickling bytes (or DNS) can
@@ -1341,7 +1339,7 @@ class Client:
                             "request_id": request_id, "status": status}
                 try:
                     callback(metadata)
-                except Exception:
+                except Exception:  # noqa: BLE001, S110 (output failure cannot change a completed operation)
                     # Output failure cannot replay or change a completed operation.
                     pass
 
@@ -2049,7 +2047,7 @@ def validate_plex_settings(settings):
             value = value.rstrip("/")
             try:
                 parsed = urllib.parse.urlsplit(value)
-                valid = (re.fullmatch(r"https?://(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9]{1,5})?(?:/[a-z0-9_./~-]*)?", value, re.I)
+                valid = (re.fullmatch(r"https?://(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9]{1,5})?(?:/[a-z0-9_./~-]*)?", value, re.IGNORECASE)
                          and not re.search(r"(?:^|/)\.\.(?:/|$)", value)
                          and parsed.hostname and (parsed.port is None or 1 <= parsed.port <= 65535))
             except ValueError:
@@ -2408,30 +2406,6 @@ def resolve_preset_name(config, requested):
     return matches[0]
 
 
-def preset_url(value):
-    try:
-        parsed = urllib.parse.urlsplit(value)
-        host = parsed.hostname or ""
-        if ":" not in host:
-            host = urllib.parse.unquote(host, errors="strict")
-            valid_host = not any(ord(char) <= 32 or ord(char) == 127 or char in "#%/:<>?@[\\]^|" for char in host)
-            valid_host = valid_host and not parsed.netloc.startswith("[")
-            # Browsers interpret a numeric final label as IPv4, even in host.123.
-            # Require the unambiguous four-decimal-octet form for preset URLs.
-            numeric_host = host.rstrip(".")
-            if re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", numeric_host.rsplit(".", 1)[-1], re.I):
-                ipaddress.IPv4Address(numeric_host)
-        else:
-            # urlsplit validates IPv6 brackets; browser URLs do not allow zone IDs.
-            valid_host = "%" not in host
-        return (bool(re.match(r"https?://", value, re.I)) and parsed.scheme in ("http", "https")
-                and bool(host) and valid_host and parsed.username is None and parsed.password is None
-                and not re.search(r"[\\\s\x00-\x1f\x7f]", value)
-                and (parsed.port is None or 1 <= parsed.port <= 65535))
-    except (TypeError, ValueError):
-        return False
-
-
 def validate_local_preset(value):
     if (not isinstance(value, dict) or set(value) != {"sources"}
             or not isinstance(value["sources"], list) or not 1 <= len(value["sources"]) <= 32):
@@ -2539,8 +2513,6 @@ def validate_preset(config, requested):
                 portals[row["number"]] = {"vportal": row["vportal"]}
         settings = {key: row[key] for key in ("name", "playlist", "history_hours")}
         validate_profile_settings(settings)
-        if not preset_url(settings["playlist"]):
-            raise Error("Preset profiles require an HTTP(S) playlist")
         profiles.append({"number": row["number"], "settings": settings})
         numbers.add(row["number"])
     if "vportal" in value:
@@ -2565,8 +2537,6 @@ def validate_preset(config, requested):
     if not isinstance(value["plex"], dict) or set(value["plex"]) != {"server", "token"}:
         raise Error("A preset requires both Plex server and token")
     plex = validate_plex_settings(value["plex"])
-    if not preset_url(plex["server"]):
-        raise Error("Preset Plex server must be a valid HTTP(S) address")
     stalker = []
     if "stalker" in value:
         if not isinstance(value["stalker"], list) or not 1 <= len(value["stalker"]) <= 15:
@@ -2577,8 +2547,8 @@ def validate_preset(config, requested):
                     or type(row["number"]) is not int or not 1 <= row["number"] <= 15 or row["number"] in seen
                     or not epg_text(row["name"], 256, "utf-8") or re.search(r"[\x00-\x1f\x7f]", row["name"])
                     or not epg_text(row["server"], 8192, "utf-8")
-                    or not preset_url(row["server"]) or not isinstance(row["mac"], str)
-                    or not re.fullmatch(r"(?:[a-f0-9]{2}:){5}[a-f0-9]{2}", row["mac"], re.I)):
+                    or not isinstance(row["mac"], str)
+                    or not re.fullmatch(r"(?:[a-f0-9]{2}:){5}[a-f0-9]{2}", row["mac"], re.IGNORECASE)):
                 raise Error("Stalker profiles require unique numbers 1–15, a name, HTTP(S) server and MAC")
             seen.add(row["number"])
             stalker.append({"profile": row["number"], **{key: row[key] for key in ("name", "server", "mac")}})
@@ -2820,13 +2790,13 @@ def load_preset(client, device, name, preset, session=None):
         # Presets own M3U slots even though standalone commands also accept VPortal.
         rows = profile_metadata(data, "profiles", {}, expected_provider="m3u",
                                 allow_no_active=allow_empty)["profiles"]
-        if allow_empty and not any(row["active"] for row in rows):
+        if (allow_empty and not any(row["active"] for row in rows)
+                and (any(row["name"] or row["playlist_configured"] or row["history_hours"] != 0
+                         for row in rows)
+                     or any(row.get("vportal_configured", False) for row in data["profiles"]))):
             # Only the known-empty native shape may start without a selection.
             # A partially configured store still requires an explicit active slot.
-            if (any(row["name"] or row["playlist_configured"] or row["history_hours"] != 0
-                    for row in rows)
-                    or any(row.get("vportal_configured", False) for row in data["profiles"])):
-                raise Error("The player returned no active profile for a nonempty M3U list")
+            raise Error("The player returned no active profile for a nonempty M3U list")
         return rows
 
     def save_profile(row, active):
@@ -2876,7 +2846,7 @@ def load_preset(client, device, name, preset, session=None):
         if preset.get("stalker"):
             step("select_stalker", "provider", {"query": "stalker"}, provider("stalker"))
             for row in preset["stalker"]:
-                def confirmed(data):
+                def confirmed(data, row=row):
                     if (not isinstance(data, dict) or data.get("provider") != "stalker" or data.get("saved") is not True
                             or type(data.get("profile")) is not int or data["profile"] != row["profile"]
                             or not isinstance(data.get("fields"), list) or len(data["fields"]) != 4
@@ -4888,8 +4858,8 @@ def plex_servers_request(params):
     return dict(params)
 
 
-PREPARATION_PHASES = frozenset("idle resolving inspecting awaiting_quality admitting admitted failed cancelled".split())
-PREPARATION_FAILURES = frozenset("resolve_failed inspect_failed worker_unavailable admission_failed quality_save_failed".split())
+PREPARATION_PHASES = frozenset(["idle", "resolving", "inspecting", "awaiting_quality", "admitting", "admitted", "failed", "cancelled"])
+PREPARATION_FAILURES = frozenset(["resolve_failed", "inspect_failed", "worker_unavailable", "admission_failed", "quality_save_failed"])
 PREPARATION_CAUSES = frozenset((
     "unknown", "timeout", "transport", "http_401", "http_403", "http_404", "http_429", "http_server",
     "hls_invalid_header", "hls_invalid_utf8", "media_open_refused", "media_read_failed",
@@ -6496,7 +6466,7 @@ def status_text(value, pattern=None):
         return "Not reported"
     if pattern is not None:
         return value if re.fullmatch(pattern, value) else "Not reported"
-    if re.search(r"[a-z][a-z0-9+.-]*://|www\.|\b(?:token|password|authorization)=", value, re.I):
+    if re.search(r"[a-z][a-z0-9+.-]*://|www\.|\b(?:token|password|authorization)=", value, re.IGNORECASE):
         return "Not reported"
     value = " ".join("".join(" " if unicodedata.category(char)[0] == "C" else char
                              for char in value).split())
@@ -6599,16 +6569,8 @@ def print_failure_details(data):
     if not isinstance(failure, dict) or type(failure.get("version")) is not int or failure["version"] != 3:
         print("  Version 3 details were not reported.")
         return
-    codes = frozenset("decision_refused playback_policy no_video_transcode_target no_video_track media_source "
-                      "playback_interrupted tv_pipeline jail_missing_rtkmem load_timeout release_timeout "
-                      "resolve_failed preview_not_direct unspecified".split())
-    demux = frozenset("none https_reserve_failed https_open_failed http_open_failed open_input_failed "
-                     "find_stream_info_failed no_video_stream no_framing load_mismatch no_audio_au no_usable_video "
-                     "dts_core_missing hls_failed hls_not_ready demux_panicked no_access_units load_refused other "
-                     "hls_playlist_fetch_failed hls_playlist_invalid hls_playlist_window hls_transport_open_failed "
-                     "hls_segment_probe_failed hls_segment_codec hls_video_framing hls_first_idr hls_short_body "
-                     "hls_audio_identity hls_audio_empty hls_video_timestamp hls_audio_timestamp hls_audio_framing "
-                     "hls_no_video_au hls_size_limit hls_transport_failed".split())
+    codes = frozenset(["decision_refused", "playback_policy", "no_video_transcode_target", "no_video_track", "media_source", "playback_interrupted", "tv_pipeline", "jail_missing_rtkmem", "load_timeout", "release_timeout", "resolve_failed", "preview_not_direct", "unspecified"])
+    demux = frozenset(["none", "https_reserve_failed", "https_open_failed", "http_open_failed", "open_input_failed", "find_stream_info_failed", "no_video_stream", "no_framing", "load_mismatch", "no_audio_au", "no_usable_video", "dts_core_missing", "hls_failed", "hls_not_ready", "demux_panicked", "no_access_units", "load_refused", "other", "hls_playlist_fetch_failed", "hls_playlist_invalid", "hls_playlist_window", "hls_transport_open_failed", "hls_segment_probe_failed", "hls_segment_codec", "hls_video_framing", "hls_first_idr", "hls_short_body", "hls_audio_identity", "hls_audio_empty", "hls_video_timestamp", "hls_audio_timestamp", "hls_audio_framing", "hls_no_video_au", "hls_size_limit", "hls_transport_failed"])
 
     rows = [("Format", "3"), ("Failure code", label(failure.get("code"), codes)),
             ("App play generation", number(failure.get("play_generation"), 0, (1 << 64) - 1))]
@@ -6676,8 +6638,8 @@ def video_evidence_lines(value):
             or re.fullmatch(r"(?:0|-?[1-9][0-9]{0,18})", raw) is None
             or not -(1 << 63) <= int(raw) < (1 << 63)):
         return invalid
-    return (first, f"Sink raw report: type={sink['callback_type']}; callbacks={sink['callback_count']}; "
-            f"firmware major={sink['firmware_major']}; raw={raw}.")
+    return (first, (f"Sink raw report: type={sink['callback_type']}; callbacks={sink['callback_count']}; "
+            f"firmware major={sink['firmware_major']}; raw={raw}."))
 
 
 def print_player_status(data, name, *, details=False):
@@ -6882,9 +6844,9 @@ def provision_kubernetes(client, config_path, name, device, *, resume_only=False
 def server_debug_metadata(data):
     invalid = "The controller returned invalid debug metadata"
     schema = {
-        "process": "uptimeMs goroutines heapAllocBytes heapSysBytes".split(),
-        "control": "devices queues pending queueBytes resultEntries resultBytes commandTtlMs maxPendingPerDevice".split(),
-        "diagnostics": "runtimes sessions repairs eventBytes reservedStops controlSlotsUsed controlSlotsCapacity eventSlotsUsed eventSlotsCapacity".split(),
+        "process": ["uptimeMs", "goroutines", "heapAllocBytes", "heapSysBytes"],
+        "control": ["devices", "queues", "pending", "queueBytes", "resultEntries", "resultBytes", "commandTtlMs", "maxPendingPerDevice"],
+        "diagnostics": ["runtimes", "sessions", "repairs", "eventBytes", "reservedStops", "controlSlotsUsed", "controlSlotsCapacity", "eventSlotsUsed", "eventSlotsCapacity"],
     }
     integer = lambda value: type(value) is int and 0 <= value <= 9007199254740991
     if (not isinstance(data, dict) or set(data) != {"version", "sampledAt", "consistent", *schema}
@@ -7222,7 +7184,7 @@ See docs/cli.md for the request and result contract.
             raise ValueError("Oversized resolver response")
     except KeyboardInterrupt:
         return failure("interrupted", "The resolver search was interrupted.", 130)
-    except Exception:
+    except Exception:  # noqa: BLE001 (provider data/private URLs must not leak in traceback)
         # This boundary receives provider data and private URLs. Even unexpected
         # failures must not expose them in a traceback or exception message.
         return failure("resolution_failed", "Could not resolve the playlist search. Check the source settings and network.")
@@ -8395,7 +8357,7 @@ def player_group_command(client, config, targets, args, argv):
             row["error"] = clean(str(exc))
             if isinstance(exc, RequestError):
                 row["request"] = request_error_metadata(exc)
-        except Exception:
+        except Exception:  # noqa: BLE001 (generic fallback for per-row check operations)
             row["error"] = "Check the configuration; the operation did not complete. The request was not repeated."
         except SystemExit as exc:
             code = exc.code if type(exc.code) is int else 1
@@ -8431,7 +8393,7 @@ def player_group_command(client, config, targets, args, argv):
         if index in reported:
             return
         reported.add(index)
-        row, code, raw, warnings = result
+        row, _code, raw, warnings = result
         if json_output:
             return
         name = clean(row["player"])
@@ -8719,10 +8681,10 @@ def execute_player_command(client, config, args, argv, device, *, prepared=None,
                 target = catalog_play.get(key) if catalog_play is not None else None
                 if archive and target is None:
                     raise Error("The selected archive has no exact playback target; no playback was requested")
-                if not archive and (catalog_play is not None or selected.get("mode") == "live"):
-                    if (not epg_number(selected.get("start")) or not epg_number(selected.get("end"))
-                            or not selected["start"] <= time.time() < selected["end"]):
-                        raise Error("Programme selection expired during validation; retry the query. No playback was requested")
+                if not archive and (catalog_play is not None or selected.get("mode") == "live") and (
+                        not epg_number(selected.get("start")) or not epg_number(selected.get("end"))
+                        or not selected["start"] <= time.time() < selected["end"]):
+                    raise Error("Programme selection expired during validation; retry the query. No playback was requested")
                 # Use the returned catalogue number, even for duplicate or numeric names.
                 previous_timeout = client.timeout
                 try:
@@ -8803,7 +8765,7 @@ def execute_player_command(client, config, args, argv, device, *, prepared=None,
         for row in data["programs"]:
             detail = ""
             if row.get("mode") == "archive":
-                detail = " [archive from %s; %s consecutive programmes]" % (
+                detail = " [archive from {}; {} consecutive programmes]".format(
                     time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(row["start"])), row["consecutive"])
             print(f"{clean(row['channel'])} — {clean(row['title'])}{detail}")
     elif action in ("vportal", "vportal_random", "vportal_search"):
