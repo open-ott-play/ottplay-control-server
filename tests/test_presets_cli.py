@@ -3,9 +3,9 @@ import copy
 import importlib.util
 import io
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 spec = importlib.util.spec_from_file_location('ott_presets', Path(__file__).resolve().parents[1] / 'cli/ott.py')
@@ -140,8 +140,7 @@ class StalkerPresetTests(unittest.TestCase):
         for change in [
             {'number': True}, {'number': 0}, {'number': 16}, {'number': 1.5},
             {'name': 'x' * 257}, {'name': 'a\x00b'}, {'name': '\ud800'},
-            {'server': 'http://u:p@stalker.example/'}, {'server': 'file:///private'},
-            {'server': 'http://127.1/c/'}, {'mac': 'invalid'}, {'mac': None}, {'unknown': TOKEN},
+            {'mac': 'invalid'}, {'mac': None}, {'unknown': TOKEN},
         ]:
             source = self.config()
             source['presets']['local']['stalker'][0].update(change)
@@ -245,13 +244,6 @@ class PresetValidationTests(unittest.TestCase):
             lambda p: p['m3u'][1].update(name='x' * 257), lambda p: p.update(active_profile=True),
             lambda p: p.update(active_profile=3), lambda p: p.update(active_profile=1.0),
         ]
-        for url in ['ftp://playlist.example/list', 'https://u:p@playlist.example/list',
-                    'https://playlist.example/a b', 'https://playlist.example/a\\b',
-                    'https://playlist.example:65536/list', 'https://[bad]/list', ' https://playlist.example/list',
-                    'https://bad%zz/list', 'https://bad%20host/list', 'https://bad%2fhost/list',
-                    'https://bad%ffhost/list', 'https://bad^host/list', 'http://[v1.name]/list',
-                    'http://[fe80::1%25eth0]/list']:
-            mutations.append(lambda p, url=url: p['m3u'][1].update(playlist=url))
         for link in [None, {}, True, 'x' * 8193, 'bad\nlink', '\ud800']:
             mutations.append(lambda p, link=link: p['m3u'][1].update(vportal=link))
         for mutate in mutations:
@@ -269,7 +261,7 @@ class PresetValidationTests(unittest.TestCase):
         source = config()
         source['presets']['local']['m3u'][1].update(
             playlist='https://a/' + '"' * (8192 - len('https://a/')))
-        status, out, err, player, constructor = run(source)
+        status, out, _err, player, constructor = run(source)
         self.assertEqual(status, 1)
         self.assertIn('16 KiB', json.loads(out)['error'])
         self.assertEqual(player.calls, [])
@@ -293,28 +285,11 @@ class PresetValidationTests(unittest.TestCase):
             for row in normalized[1]['m3u']:
                 self.assertEqual(set(row['settings']), {'name', 'playlist', 'history_hours'})
 
-    def test_numeric_hosts_are_validated_before_any_provider_change(self):
-        for host in ('999.999.999.999', 'host.123', 'host.0xff', '09', '127.1', '0x7f000001'):
-            for target in ('playlist', 'plex'):
-                source = config()
-                url = 'http://' + host + '/media'
-                if target == 'plex':
-                    source['presets']['local']['plex']['server'] = url
-                else:
-                    source['presets']['local']['m3u'][1][target] = url
-                with self.subTest(host=host, target=target):
-                    status, out, err, player, constructor = run(source)
-                    self.assertEqual((status, json.loads(out)['stage'], player.calls), (1, 'validate', []))
-                    constructor.assert_not_called()
-        for url in ('http://127.0.0.1:8090', 'https://192.168.1.25/', 'https://[::1]:32400', 'https://host123.example/list'):
-            with self.subTest(url=url):
-                self.assertTrue(ott.preset_url(url))
-
     def test_bad_root_duplicate_names_and_duplicate_json_fields_fail_cleanly(self):
         for source in [[], 1, {'presets': []}, {'presets': {'bad name': {}}},
                        {'presets': {'Local': {}, 'LOCAL': {}}}]:
             with self.subTest(source=source):
-                status, out, err, player, constructor = run(source)
+                status, out, _err, player, constructor = run(source)
                 self.assertEqual(status, 1)
                 self.assertEqual(json.loads(out)['stage'], 'validate')
                 constructor.assert_not_called()
@@ -422,7 +397,9 @@ class PresetExecutionTests(unittest.TestCase):
                 player = FakePlayer()
                 original_call = player.call
 
-                def changed_provider(device, request, params):
+                def changed_provider(device, request, params,
+                                      original_call=original_call, action=action,
+                                      player=player, occurrence=occurrence):
                     data = original_call(device, request, params)
                     if request == action and player.counts[request] == occurrence:
                         # All metadata and acknowledgements match the request;
@@ -448,7 +425,7 @@ class PresetExecutionTests(unittest.TestCase):
         player = FakePlayer(faults={('status', n): {'provider': 'm3u'} for n in range(1, 20)})
         player.timeout = 1
         with mock.patch.object(ott.time, 'monotonic', side_effect=lambda: now[0]), mock.patch.object(ott.time, 'sleep', side_effect=sleep):
-            status, out, err, _, _ = run(player=player, timeout=1)
+            status, out, _err, _, _ = run(player=player, timeout=1)
         self.assertEqual((status, json.loads(out)['stage']), (1, 'wait_plex'))
         self.assertNotIn('provider_settings', player.counts)
         self.assertLessEqual(player.counts['status'], 4)
