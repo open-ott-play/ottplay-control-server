@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"github.com/open-ott-play/ottplay-control-server/internal/wire"
 	"io"
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,26 +20,47 @@ import (
 const MaxDevices = 64
 
 type Device struct {
-	ID    string `json:"id"`
-	Token string `json:"token"`
+	ID          string             `json:"id"`
+	Token       string             `json:"token"`
+	Diagnostics *DeviceDiagnostics `json:"diagnostics,omitempty"`
 }
 
 type Config struct {
-	Listen              string   `json:"listen"`
-	AdminToken          string   `json:"admin_token"`
-	AllowedOrigins      []string `json:"allowed_origins"`
-	AllowNullOrigin     bool     `json:"allow_null_origin,omitempty"`
-	Devices             []Device `json:"devices"`
-	CommandTTLSeconds   int      `json:"command_ttl_seconds"`
-	MaxPendingPerDevice int      `json:"max_pending_per_device"`
+	PlayerState         *PlayerState      `json:"player_state,omitempty"`
+	Listen              string            `json:"listen"`
+	AdminToken          string            `json:"admin_token"`
+	AllowedOrigins      []string          `json:"allowed_origins"`
+	AllowNullOrigin     bool              `json:"allow_null_origin,omitempty"`
+	Devices             []Device          `json:"devices"`
+	CommandTTLSeconds   int               `json:"command_ttl_seconds"`
+	MaxPendingPerDevice int               `json:"max_pending_per_device"`
+	Discovery           *Discovery        `json:"discovery,omitempty"`
+	Diagnostics         *Diagnostics      `json:"diagnostics,omitempty"`
+	Operators           []CommandOperator `json:"operators,omitempty"`
+	Journal             *CommandJournal   `json:"journal,omitempty"`
+	HomeAssistant       *HomeAssistant    `json:"home_assistant,omitempty"`
+	Televisions         []Television      `json:"televisions,omitempty"`
+	DeviceRegistry      *DeviceRegistry   `json:"device_registry,omitempty"`
 }
 
-var deviceID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-var token = regexp.MustCompile(`^[A-Za-z0-9_-]{32,256}$`)
+var deviceID = regexp.MustCompile(wire.DeviceIdPattern)
+var token = regexp.MustCompile(wire.TokenPattern)
 
 func (c *Config) Defaults() {
+	for i := range c.Televisions {
+		c.Televisions[i].Defaults()
+	}
+	if c.HomeAssistant != nil {
+		c.HomeAssistant.Defaults()
+	}
+	if c.Journal != nil {
+		c.Journal.Defaults()
+	}
+	if c.Diagnostics != nil {
+		c.Diagnostics.Defaults()
+	}
 	if c.Listen == "" {
-		c.Listen = "127.0.0.1:8081"
+		c.Listen = "0.0.0.0:8081"
 	}
 	if c.CommandTTLSeconds == 0 {
 		c.CommandTTLSeconds = 60
@@ -51,6 +74,73 @@ func (c *Config) Defaults() {
 }
 
 func (c Config) Validate() error {
+	if err := c.validateTelevisions(); err != nil {
+		return err
+	}
+	if c.PlayerState != nil {
+		if err := c.PlayerState.Validate(); err != nil {
+			return err
+		}
+		paths := []string{}
+		if c.Journal != nil {
+			paths = append(paths, c.Journal.Path)
+		}
+		if c.DeviceRegistry != nil {
+			paths = append(paths, c.DeviceRegistry.Path)
+		}
+		for _, path := range paths {
+			path = filepath.Clean(path)
+			if path == c.PlayerState.Path || path+".lock" == c.PlayerState.Path || path == c.PlayerState.Path+".lock" {
+				return errors.New("player_state must use a separate private file")
+			}
+		}
+	}
+
+	if c.DeviceRegistry != nil {
+		if err := c.DeviceRegistry.Validate(); err != nil {
+			return err
+		}
+		if c.Journal != nil && (c.Journal.Path == c.DeviceRegistry.Path || c.Journal.Path+".lock" == c.DeviceRegistry.Path || c.Journal.Path == c.DeviceRegistry.Path+".lock") {
+			return errors.New("registry and journal must use different files")
+		}
+	}
+	if c.HomeAssistant != nil {
+		if err := c.HomeAssistant.Validate(); err != nil {
+			return err
+		}
+		if c.HomeAssistant.Enabled {
+			configured := map[string]bool{}
+			for _, d := range c.Devices {
+				configured[d.ID] = true
+			}
+			for _, r := range c.HomeAssistant.Rules {
+				for _, id := range r.Targets {
+					if !configured[id] && c.DeviceRegistry == nil {
+						return errors.New("home_assistant rule target must name a configured device")
+					}
+				}
+			}
+		}
+	}
+	if c.Journal != nil {
+		if err := c.Journal.Validate(); err != nil {
+			return err
+		}
+		if c.Journal.RetentionSeconds < c.CommandTTLSeconds {
+			return errors.New("journal retention must cover command TTL")
+		}
+	}
+	if err := c.validateOperators(); err != nil {
+		return err
+	}
+	if err := c.validateDiagnostics(); err != nil {
+		return err
+	}
+	if c.Discovery != nil {
+		if err := c.Discovery.Validate(); err != nil {
+			return err
+		}
+	}
 	_, port, err := net.SplitHostPort(c.Listen)
 	if err != nil {
 		return errors.New("listen must be a host:port address")
@@ -62,7 +152,7 @@ func (c Config) Validate() error {
 	if !token.MatchString(c.AdminToken) {
 		return errors.New("admin_token must contain 32..256 URL-safe characters")
 	}
-	if len(c.Devices) == 0 || len(c.Devices) > MaxDevices {
+	if (len(c.Devices) == 0 && c.DeviceRegistry == nil) || len(c.Devices) > MaxDevices {
 		return errors.New("devices must contain 1..64 entries")
 	}
 	ids, tokens := map[string]bool{}, map[string]bool{c.AdminToken: true}
@@ -119,6 +209,15 @@ func Load(path string) (Config, error) {
 		return c, errors.New("configuration must contain one JSON object")
 	}
 	c.Defaults()
+	configurationPath, err := filepath.Abs(path)
+	if err != nil {
+		return c, errors.New("cannot resolve configuration path")
+	}
+	for _, tv := range c.Televisions {
+		if tv.ClientKeyFile == configurationPath {
+			return c, errors.New("television key file must not replace the server configuration")
+		}
+	}
 	return c, c.Validate()
 }
 

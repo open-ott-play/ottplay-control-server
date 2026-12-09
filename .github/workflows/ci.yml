@@ -11,27 +11,72 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-26-intel, windows-latest]
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.8'
+          go-version-file: go.mod
           cache: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
+      - name: Require consistent CI action versions
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r .github/requirements-workflow-contracts.txt
+          python3 scripts/workflow_contracts.py --actions-only
+      - name: Install and run hash-locked Python quality diagnostics
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r .github/requirements-lint.txt
+          python3 -m ruff check --select E9,F63,F7,F82 cli scripts tests native tools
+      - name: Check generated wire contracts
+        run: python3 scripts/generate-wire-contracts.py --check
       - name: Verify formatting and static checks
         run: |
           test -z "$(gofmt -l cmd internal)"
           go vet ./...
       - name: Run race detector
         run: go test -race -count=1 ./...
+      - name: Check Android maintenance agent formatting and static analysis
+        if: runner.os != 'Windows'
+        working-directory: native/android-agent
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+      - name: Test Android maintenance agent Go code
+        if: runner.os != 'Windows'
+        working-directory: native/android-agent
+        run: go test -race ./...
+      - name: Test Android update tooling
+        if: runner.os != 'Windows'
+        working-directory: native/android-agent
+        run: python3 -m unittest discover -s . -p '*_test.py' -v
+      - name: Test Android player bridge
+        if: runner.os != 'Windows'
+        working-directory: native/android-agent
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test player.test.cjs
+      - name: Cross-build Android maintenance agent
+        if: runner.os != 'Windows'
+        working-directory: native/android-agent
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -o /tmp/ott-android-agent .
+      - name: Test terminal CLI
+        run: |
+          if [ "$RUNNER_OS" != Windows ]; then
+            python3 -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-plex-shortcuts.txt
+          fi
+          python3 -m unittest discover -s tests -v
       - name: Scan reachable Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
       - name: Exercise the native binary
@@ -42,13 +87,18 @@ jobs:
           python scripts/smoke_binary.py "dist/ottplay-control-server${suffix}"
   packaging:
     name: Deployment packaging
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && (vars.CI_RUNNER_LABELS || '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - name: Check deployment contracts
@@ -60,9 +110,9 @@ jobs:
           helm lint charts/ottplay-control-server --set image.tag=v0.1.0-test.1
           helm template control charts/ottplay-control-server --set image.tag=v0.1.0-test.1 > /tmp/kubernetes.yaml
           helm template control charts/ottplay-control-server -f deploy/k3s-values.yaml --set image.tag=v0.1.0-test.1 --set ingress.enabled=true --set ingress.host=control.example.test > /tmp/k3s.yaml
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build native container
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           load: true

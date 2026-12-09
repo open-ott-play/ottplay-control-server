@@ -30,6 +30,29 @@ ARCHIVE = "ottplay-control-server-container.oci.tar"
 TAG = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:beta|rc)\.[1-9]\d*)?", re.ASCII)
 
 
+class RegistryError(rc.ReleaseError):
+    """A static operator-facing diagnostic, never raw network output."""
+
+
+def registry_require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RegistryError(message)
+
+
+def registry_error_category(stderr: bytes) -> str:
+    """Return an allowlisted hint without emitting credentials, URLs or server text."""
+    error = stderr.decode("utf-8", errors="replace").lower()
+    for category, markers in (
+        ("not-found", ("name_unknown", "name unknown:", "repository does not exist", "404")),
+        ("access-denied", ("unauthorized", "denied", "forbidden", "401", "403")),
+        ("rate-limited", ("too many requests", "429")),
+        ("transport", ("timeout", "tls", "certificate", "connection", "no such host")),
+    ):
+        if any(marker in error for marker in markers):
+            return category
+    return "unclassified"
+
+
 def validate_candidate(raw: bytes, tag: str) -> dict:
     """Extend the toolkit's RC verifier to frozen beta plans without rewriting evidence."""
     rc.require(TAG.fullmatch(tag), "An exact beta, RC or stable release tag is required")
@@ -92,6 +115,11 @@ def verify_release(gh, tag: str, directory: Path) -> dict:
     rc.require(policy.get("container_assets") == {ARCHIVE: IMAGE}, "Container destination mapping is not the approved project mapping")
     plan = validate_plan(manifest.get("version_plan"), policy, manifest["source_sha"])
     receipts = verify_receipts(directory, plan, manifest["assets"], policy)
+    if "fuzzing" in policy and manifest["channel"] == "rc":
+        from release_fuzz import split_receipts
+
+        receipts, validation = split_receipts(receipts)
+        rc.require(manifest.get("validation_receipts") == [{"name": item["name"], "sha256": item["sha256"]} for item in validation], "Manifest validation receipt inventory differs from payload receipts")
     rc.require(manifest.get("build_receipts") == [{"name": item["name"], "sha256": item["sha256"]} for item in receipts], "Manifest receipt inventory differs from payload receipts")
     verify_declared_artifacts(directory, policy, plan)
     rc.require((directory / ARCHIVE).is_file(), "Verified OCI archive is missing")
@@ -129,36 +157,56 @@ def tag_for_run(gh, run_id: int) -> str | None:
     return releases[0]["tag_name"] if releases else None
 
 
-def command(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+def command(args: list[str], operation: str = "registry operation", **kwargs) -> subprocess.CompletedProcess:
     result = subprocess.run(args, capture_output=True, check=False, **kwargs)
-    rc.require(result.returncode == 0, "Registry command failed; check registry access and availability")
+    registry_require(result.returncode == 0, "Registry command failed during " + operation + " (" + registry_error_category(result.stderr) + ")")
     return result
 
 
 def publish_archive(archive: Path, tag: str, execute: bool) -> dict:
     """Retain every manifest digest and refuse conflicting exact version tags."""
     rc.require(TAG.fullmatch(tag), "Invalid immutable image tag")
-    local = command(["skopeo", "inspect", "--raw", "oci-archive:" + str(archive)]).stdout
+    local = command(["skopeo", "inspect", "--raw", "oci-archive:" + str(archive)], operation="verified archive inspection").stdout
     rc.require(bool(local), "OCI archive has no root manifest")
     expected = "sha256:" + rc.digest(local)
     reference = IMAGE + ":" + tag
     inventory = subprocess.run(["skopeo", "list-tags", "docker://" + IMAGE], capture_output=True, check=False)
+    if inventory.returncode != 0:
+        error = inventory.stderr.decode("utf-8", errors="replace").lower()
+        missing = "name_unknown" in error or "name unknown:" in error or "repository does not exist" in error
+        # A new GHCR namespace can deny pull-scope token requests before its
+        # first push; its error text varies across copier and registry versions.
+        # No error proves a tag absent. An authenticated execution may create
+        # only content-addressed objects, verify them, then require readable
+        # inventory before any named-tag write. Authorization and TLS failures
+        # still fail the copy itself; existing version tags remain untouched.
+        if execute:
+            print("Registry inventory unreadable (" + registry_error_category(inventory.stderr) + "); attempting verified digest-only bootstrap", file=sys.stderr)
+            immutable = "docker://" + IMAGE + "@" + expected
+            command(["skopeo", "copy", "--all", "--preserve-digests", "oci-archive:" + str(archive), immutable], operation="immutable namespace bootstrap")
+            remote = command(["skopeo", "inspect", "--raw", immutable], operation="immutable bootstrap verification").stdout
+            registry_require("sha256:" + rc.digest(remote) == expected, "Immutable bootstrap digest differs from verified archive")
+            inventory = subprocess.run(["skopeo", "list-tags", "docker://" + IMAGE], capture_output=True, check=False)
+            registry_require(inventory.returncode == 0, "Registry inventory remains unreadable after immutable bootstrap (" + registry_error_category(inventory.stderr) + "); no version tag was written")
+        elif not (missing and not execute):
+            raise RegistryError("Cannot establish registry tag inventory (" + registry_error_category(inventory.stderr) + "); no version tag was written")
     if inventory.returncode == 0:
-        tags = json.loads(inventory.stdout).get("Tags")
-        rc.require(isinstance(tags, list), "Invalid registry tag inventory")
+        data = json.loads(inventory.stdout)
+        registry_require(isinstance(data, dict) and "Tags" in data, "Invalid registry tag inventory")
+        tags = [] if data["Tags"] is None else data["Tags"]
+        registry_require(isinstance(tags, list) and all(isinstance(tag, str) for tag in tags), "Invalid registry tag inventory")
         exists = tag in tags
     else:
-        error = inventory.stderr.decode("utf-8", errors="replace")
-        rc.require("NAME_UNKNOWN" in error or "repository does not exist" in error, "Cannot establish registry tag inventory")
+        # Only the read-only, explicit NAME_UNKNOWN branch reaches this point.
         exists = False
     if exists:
-        remote = command(["skopeo", "inspect", "--raw", "docker://" + reference]).stdout
-        rc.require("sha256:" + rc.digest(remote) == expected, "Existing registry tag conflicts with verified release bytes")
+        remote = command(["skopeo", "inspect", "--raw", "docker://" + reference], operation="existing version inspection").stdout
+        registry_require("sha256:" + rc.digest(remote) == expected, "Existing registry tag conflicts with verified release bytes")
         state = "already-published"
     elif execute:
-        command(["skopeo", "copy", "--all", "--preserve-digests", "oci-archive:" + str(archive), "docker://" + reference])
-        remote = command(["skopeo", "inspect", "--raw", "docker://" + reference]).stdout
-        rc.require("sha256:" + rc.digest(remote) == expected, "Published registry digest differs from verified archive")
+        command(["skopeo", "copy", "--all", "--preserve-digests", "oci-archive:" + str(archive), "docker://" + reference], operation="new version publication")
+        remote = command(["skopeo", "inspect", "--raw", "docker://" + reference], operation="published version verification").stdout
+        registry_require("sha256:" + rc.digest(remote) == expected, "Published registry digest differs from verified archive")
         state = "published"
     else:
         state = "verified-only"
@@ -172,6 +220,7 @@ def main() -> int:
     selection.add_argument("--run-id", type=int)
     parser.add_argument("--execute", action="store_true")
     args = parser.parse_args()
+    phase = "release discovery"
     try:
         gh = rc.GitHub(REPOSITORY)
         tag = args.tag or tag_for_run(gh, rc.positive(args.run_id, "run ID"))
@@ -180,18 +229,24 @@ def main() -> int:
             return 0
         with tempfile.TemporaryDirectory(prefix="ottplay-ghcr-") as temporary:
             directory = Path(temporary)
+            phase = "release provenance and payload verification"
             manifest = verify_release(gh, tag, directory)
             if args.execute:
+                phase = "registry authentication"
                 rc.require(os.environ.get("GITHUB_REPOSITORY") == REPOSITORY and os.environ.get("GH_TOKEN") and os.environ.get("GITHUB_ACTOR"), "Authenticated project Actions context is required for publication")
                 os.environ["REGISTRY_AUTH_FILE"] = str(directory / "registry-auth.json")
-                command(["skopeo", "login", "--username", os.environ["GITHUB_ACTOR"], "--password-stdin", "ghcr.io"], input=os.environ["GH_TOKEN"].encode())
+                command(["skopeo", "login", "--username", os.environ["GITHUB_ACTOR"], "--password-stdin", "ghcr.io"], operation="registry authentication", input=os.environ["GH_TOKEN"].encode())
+            phase = "verified OCI publication"
             result = publish_archive(directory / ARCHIVE, tag, args.execute)
             result.update({"tag": tag, "source_sha": manifest["source_sha"], "release_run_id": manifest["run_id"]})
             print(json.dumps(result, sort_keys=True))
         return 0
+    except RegistryError as error:
+        print(f"GHCR publication failed: {error}", file=sys.stderr)
+        return 1
     except (rc.ReleaseError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
         # Network tools can include bearer credentials or signed redirect URLs.
-        print("GHCR verification/publication failed; no unchecked image will be copied.", file=sys.stderr)
+        print(f"GHCR publication failed during {phase}; no unchecked image will be copied.", file=sys.stderr)
         return 1
 
 
