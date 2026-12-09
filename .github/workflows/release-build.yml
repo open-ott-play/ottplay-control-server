@@ -22,24 +22,29 @@ defaults:
 jobs:
   binaries:
     name: Build (${{ matrix.target }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         target: [linux-amd64, linux-arm64, linux-armv7, darwin-amd64, darwin-arm64, windows-amd64, windows-arm64]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.26.8'
+          go-version-file: go.mod
           cache: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.release_plan_artifact }}
           path: .
@@ -49,42 +54,55 @@ jobs:
         env:
           BUILD_TARGET: ${{ matrix.target }}
         run: python3 scripts/build.py "$BUILD_TARGET"
+      - name: Build Android maintenance companion
+        if: matrix.target == 'linux-armv7'
+        run: python3 native/android-agent/build.py
       - name: Run native release binary
         if: matrix.target == 'linux-amd64'
         run: python3 scripts/smoke_binary.py dist/ottplay-control-server-linux-amd64
       - name: Stage exact versioned assets
         env:
           BUILD_TARGET: ${{ matrix.target }}
-        run: python3 scripts/stage_release_assets.py --target "$BUILD_TARGET" --pattern "dist/ottplay-control-server-$BUILD_TARGET*"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        run: |
+          if [ "$BUILD_TARGET" = linux-armv7 ]; then
+            python3 scripts/stage_release_assets.py --target "$BUILD_TARGET" --pattern "dist/ottplay-control-server-$BUILD_TARGET*" --pattern "dist/ottplay-control-server-android-agent.tar.gz"
+          else
+            python3 scripts/stage_release_assets.py --target "$BUILD_TARGET" --pattern "dist/ottplay-control-server-$BUILD_TARGET*"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-${{ matrix.target }}
+          name: release-assets-${{ matrix.target }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: release-assets/${{ matrix.target }}/*
           if-no-files-found: error
           retention-days: 14
   container:
     name: Build multi-platform OCI archive
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.release_plan_artifact }}
           path: .
       - run: python3 scripts/version_plan.py sync --root . --plan .release-plan.json
       - run: python3 scripts/check-release-version.py "$RELEASE_VERSION" "$RELEASE_CHANNEL"
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - id: metadata
         run: |
           python3 scripts/release_container_labels.py --github-output "$GITHUB_OUTPUT"
           printf 'date=%s\n' "$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -105,24 +123,29 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - run: python3 scripts/stage_release_assets.py --target container --pattern ottplay-control-server-container.oci.tar
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-container
+          name: release-assets-container-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: release-assets/container/*
           if-no-files-found: error
           retention-days: 14
   deployment:
     name: Package deployment resources
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((vars.CI_RUNNER_MODE == 'self-hosted' || vars.CI_RUNNER_MODE == 'k3s') && (contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && (vars.CI_RUNNER_RELEASE_LABELS || '[]') || '["ubuntu-latest"]') }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.release_plan_artifact }}
           path: .
@@ -131,9 +154,9 @@ jobs:
         run: |
           python3 scripts/package_deployment.py
           python3 scripts/stage_release_assets.py --target deployment --pattern 'dist/ottplay-control-server-*'
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-assets-deployment
+          name: release-assets-deployment-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
           path: release-assets/deployment/*
           if-no-files-found: error
           retention-days: 14

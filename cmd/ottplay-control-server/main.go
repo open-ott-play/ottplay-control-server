@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/open-ott-play/ottplay-control-server/internal/config"
 	"github.com/open-ott-play/ottplay-control-server/internal/control"
+	"github.com/open-ott-play/ottplay-control-server/internal/homeassistant"
 )
 
 var version = "dev"
@@ -27,14 +27,14 @@ func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func run(args []string, out, errOut io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(errOut, "Usage: ottplay-control-server <serve|init|validate|version|healthcheck> [options]")
+		fmt.Fprintln(errOut, "Usage: ottplay-control-server <serve|init|registry-init|validate|version|healthcheck> [options]")
 		return 2
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	// Flag errors can contain supplied values, including accidental credentials.
 	f.SetOutput(io.Discard)
 	configPath := ""
-	if args[0] == "serve" || args[0] == "init" || args[0] == "validate" {
+	if args[0] == "serve" || args[0] == "init" || args[0] == "validate" || args[0] == "registry-init" {
 		f.StringVar(&configPath, "config", "", "Configuration JSON path")
 	}
 	deviceID, listen, cert, key, probe := "", "", "", "", ""
@@ -47,7 +47,7 @@ func run(args []string, out, errOut io.Writer) int {
 		f.StringVar(&key, "tls-key", "", "TLS private key PEM path")
 	case "healthcheck":
 		f.StringVar(&probe, "url", "http://127.0.0.1:8081/healthz", "Full health probe URL")
-	case "version", "validate":
+	case "version", "validate", "registry-init":
 	default:
 		fmt.Fprintln(errOut, "Unknown command.")
 		return 2
@@ -63,7 +63,7 @@ func run(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, "Invalid command options.")
 		return 2
 	}
-	if (args[0] == "init" || args[0] == "validate" || args[0] == "serve") && configPath == "" {
+	if (args[0] == "init" || args[0] == "validate" || args[0] == "serve" || args[0] == "registry-init") && configPath == "" {
 		fmt.Fprintln(errOut, "--config is required.")
 		return 2
 	}
@@ -84,7 +84,9 @@ func run(args []string, out, errOut io.Writer) int {
 			fmt.Fprintln(errOut, "Invalid healthcheck URL.")
 			return 2
 		}
-		client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+		transport := newHealthcheckTransport()
+		defer transport.CloseIdleConnections()
+		client := &http.Client{Transport: transport, Timeout: 5 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 		resp, err := client.Get(probe)
 		if err != nil {
 			fmt.Fprintln(errOut, "Healthcheck failed.")
@@ -103,7 +105,19 @@ func run(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, err)
 		return 1
 	}
+	if args[0] == "registry-init" {
+		if control.InitDeviceRegistry(c) != nil {
+			fmt.Fprintln(errOut, "Cannot initialize device registry.")
+			return 1
+		}
+		fmt.Fprintln(out, "Private device registry initialized. Existing state is never overwritten.")
+		return 0
+	}
 	if args[0] == "validate" {
+		if err := control.ValidateDeviceRegistry(c); err != nil {
+			fmt.Fprintln(errOut, "Device registry validation failed:", err)
+			return 1
+		}
 		fmt.Fprintln(out, "Configuration is valid.")
 		return 0
 	}
@@ -118,18 +132,37 @@ func run(args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, err)
 		return 1
 	}
+	tlsConfig, err := loadServerTLSConfig(cert, key)
+	if err != nil {
+		fmt.Fprintln(errOut, "Invalid TLS certificate or key.")
+		return 1
+	}
 	h, err := control.New(c)
 	if err != nil {
 		fmt.Fprintln(errOut, "Cannot initialize server.")
 		return 1
 	}
-	server := &http.Server{Addr: c.Listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}, ErrorLog: log.New(io.Discard, "", 0)}
+	defer h.Close()
+	server := &http.Server{Addr: c.Listen, Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192, TLSConfig: tlsConfig, ErrorLog: log.New(io.Discard, "", 0)}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if c.HomeAssistant != nil && c.HomeAssistant.Enabled {
+		bridge := homeassistant.New(*c.HomeAssistant, h.DeliverNotification)
+		bridge.SetCameraTargets(h.NotificationTargets, h.NotificationMediaTargets)
+		h.SetHomeAssistantStatus(func() homeassistant.Snapshot { return bridge.Snapshot() })
+		bridgeCtx, cancelBridge := context.WithCancel(ctx)
+		bridgeDone := make(chan struct{})
+		go func() {
+			defer close(bridgeDone)
+			bridge.Run(bridgeCtx)
+		}()
+		defer func() { cancelBridge(); <-bridgeDone }()
+	}
 	done := make(chan error, 1)
 	go func() {
 		if cert != "" {
-			done <- server.ListenAndServeTLS(cert, key)
+			// Serve the exact key pair checked before binding, without reloading files.
+			done <- server.ListenAndServeTLS("", "")
 		} else {
 			done <- server.ListenAndServe()
 		}

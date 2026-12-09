@@ -1,6 +1,7 @@
 """Offline project GHCR trust-boundary and no-rebuild publication contracts."""
 
 import copy
+from contextlib import redirect_stderr
 import io
 import json
 from pathlib import Path
@@ -16,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import publish_ghcr as publish
 import release_control as rc
 from version_plan import create_plan, plan_digest
+from release_fuzz import profile as fuzz_profile
 
 
 class FakeGitHub:
@@ -88,14 +90,21 @@ class VerificationTests(unittest.TestCase):
         gh = FakeGitHub()
         plan = create_plan("0.1.0", "rc", 1, gh.sha, gh.policy)
         manifest = {**gh.manifest, "channel": "rc", "tag": plan["tag"], "version_plan": plan, "plan_sha256": plan_digest(plan)}
+        fuzz_receipt = {"name": "release-inputs-fuzz.json", "sha256": "d" * 64, "inputs": {"artifacts": [{"name": "fuzz-report.json"}]}}
+        manifest["fuzzing_profile"] = fuzz_profile(gh.policy, "rc")
+        manifest["assets"] = [*manifest["assets"], {"name": "release-inputs-fuzz.json", "size": 1, "sha256": "d" * 64}, {"name": "fuzz-report.json", "size": 1, "sha256": "e" * 64}]
+        manifest["validation_receipts"] = [{"name": "release-inputs-fuzz.json", "sha256": "d" * 64}]
         self.assertEqual(publish.validate_candidate(json.dumps(manifest).encode(), plan["tag"]), manifest)
         def verified(_gh, tag, directory):
             self.assertEqual(tag, "v0.1.0")
             (directory / publish.ARCHIVE).write_bytes(gh.payload)
             return manifest
-        with tempfile.TemporaryDirectory() as temporary, patch.object(publish, "verified_assets", side_effect=verified) as stable, patch.object(publish, "verify_receipts", return_value=[]), patch.object(publish, "verify_declared_artifacts"):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(publish, "verified_assets", side_effect=verified) as stable, patch.object(publish, "verify_receipts", return_value=[fuzz_receipt]), patch.object(publish, "verify_declared_artifacts"):
             self.assertEqual(publish.verify_release(gh, "v0.1.0", Path(temporary)), manifest)
             stable.assert_called_once()
+            manifest["validation_receipts"][0]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(rc.ReleaseError, "validation receipt inventory"):
+                publish.verify_release(gh, "v0.1.0", Path(temporary))
 
     def test_destination_policy_and_receipt_coverage_cannot_be_bypassed(self):
         gh = FakeGitHub()
@@ -153,8 +162,11 @@ class RegistryTests(unittest.TestCase):
             item = outputs.pop(0)
             return subprocess.CompletedProcess(args, *item)
         with patch.object(publish.subprocess, "run", side_effect=completed) as process:
-            result = publish.publish_archive(Path("/safe/image.tar"), "v0.1.0-beta.1", execute)
-            return result, [call.args[0] for call in process.call_args_list]
+            try:
+                result = publish.publish_archive(Path("/safe/image.tar"), "v0.1.0-beta.1", execute)
+            finally:
+                self.last_calls = [call.args[0] for call in process.call_args_list]
+            return result, self.last_calls
 
     def test_new_tag_copies_all_without_rebuild_and_verifies_digest(self):
         result, calls = self.call([(0, b"root", b""), (0, b'{"Tags":[]}', b""), (0, b"", b""), (0, b"root", b"")])
@@ -166,9 +178,10 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(result["state"], "already-published")
         self.assertFalse(any("copy" in call for call in calls))
 
-    def test_conflicting_tag_and_uncertain_inventory_never_copy(self):
-        for outputs in ([(0, b"root", b""), (0, b'{"Tags":["v0.1.0-beta.1"]}', b""), (0, b"different", b"")], [(0, b"root", b""), (1, b"", b"unauthorized")]):
-            with self.assertRaises(rc.ReleaseError): self.call(outputs)
+    def test_conflicting_readable_tag_never_copies(self):
+        with self.assertRaises(rc.ReleaseError):
+            self.call([(0, b"root", b""), (0, b'{"Tags":["v0.1.0-beta.1"]}', b""), (0, b"different", b"")])
+        self.assertFalse(any("copy" in call for call in self.last_calls))
 
     def test_postcopy_digest_must_still_match(self):
         with self.assertRaises(rc.ReleaseError):
@@ -178,6 +191,66 @@ class RegistryTests(unittest.TestCase):
         result, calls = self.call([(0, b"root", b""), (1, b"", b"NAME_UNKNOWN")], execute=False)
         self.assertEqual(result["state"], "verified-only")
         self.assertFalse(any("copy" in call for call in calls))
+
+    def test_first_namespace_bootstrap_uses_only_digest_before_readable_inventory(self):
+        for error in (b"Requesting bearer token: received unexpected HTTP status: 403 Forbidden", b"name unknown: repository name not known to registry", b"StatusCode: 403", b"unauthorized", b"unrecognized registry response"):
+            outputs = [(0, b"root", b""), (1, b"", error), (0, b"", b""), (0, b"root", b""), (0, b'{"Tags":null}', b""), (0, b"", b""), (0, b"root", b"")]
+            result, calls = self.call(outputs)
+            self.assertEqual(result["state"], "published")
+            self.assertEqual(calls[2], ["skopeo", "copy", "--all", "--preserve-digests", "oci-archive:/safe/image.tar", "docker://" + publish.IMAGE + "@sha256:" + rc.digest(b"root")])
+            self.assertEqual(calls[4], ["skopeo", "list-tags", "docker://" + publish.IMAGE])
+            self.assertEqual(calls[5][-1], "docker://" + publish.IMAGE + ":v0.1.0-beta.1")
+
+    def test_bootstrap_cannot_bypass_unreadable_inventory_or_conflicting_tag(self):
+        for error in (b"403 Forbidden", b"unauthorized", b"unknown response"):
+            prefix = [(0, b"root", b""), (1, b"", error), (0, b"", b""), (0, b"root", b"")]
+            for tail in ([(1, b"", error)], [(0, b'{"Tags":["v0.1.0-beta.1"]}', b""), (0, b"conflict", b"")]):
+                with self.assertRaises(publish.RegistryError):
+                    self.call(prefix + tail)
+                copies = [c for c in self.last_calls if "copy" in c]
+                self.assertEqual(len(copies), 1)
+                self.assertIn("@sha256:", copies[0][-1])
+
+    def test_failed_digest_bootstrap_never_inspects_or_writes_version_tags(self):
+        for error in (b"unauthorized", b"TLS handshake timeout", b"unknown registry error"):
+            with self.assertRaisesRegex(publish.RegistryError, "immutable namespace bootstrap"):
+                self.call([(0, b"root", b""), (1, b"", error), (1, b"", error)])
+            self.assertEqual(len(self.last_calls), 3)
+            self.assertIn("@sha256:", self.last_calls[-1][-1])
+
+    def test_bootstrap_wrong_digest_never_reaches_named_tag(self):
+        with self.assertRaisesRegex(publish.RegistryError, "bootstrap digest"):
+            self.call([(0, b"root", b""), (1, b"", b"403 Forbidden"), (0, b"", b""), (0, b"changed", b"")])
+        self.assertEqual(len([c for c in self.last_calls if "copy" in c]), 1)
+
+    def test_403_dry_run_and_other_registry_errors_never_write(self):
+        for error in (b"403 Forbidden", b"unauthorized", b"TLS handshake timeout", b"unknown registry error"):
+            with self.assertRaises(publish.RegistryError):
+                self.call([(0, b"root", b""), (1, b"", error)], execute=False)
+            self.assertFalse(any("copy" in c for c in self.last_calls))
+
+    def test_registry_diagnostic_reports_operation_without_raw_stderr(self):
+        with self.assertRaisesRegex(publish.RegistryError, "immutable namespace bootstrap") as caught:
+            self.call([(0, b"root", b""), (1, b"", b"403 Forbidden"), (1, b"", b"bearer-secret and signed-url")])
+        self.assertNotIn("bearer-secret", str(caught.exception))
+        self.assertNotIn("signed-url", str(caught.exception))
+
+    def test_registry_categories_are_allowlisted_and_never_copy_error_text(self):
+        for raw, expected in ((b"NAME_UNKNOWN bearer-secret", "not-found"), (b"StatusCode: 403 signed-url", "access-denied"), (b"429 Too Many Requests signed-url", "rate-limited"), (b"TLS handshake timeout bearer-secret", "transport"), (b"bearer-secret signed-url", "unclassified")):
+            self.assertEqual(publish.registry_error_category(raw), expected)
+        output = io.StringIO()
+        with redirect_stderr(output), self.assertRaises(publish.RegistryError):
+            self.call([(0, b"root", b""), (1, b"", b"bearer-secret signed-url"), (1, b"", b"bearer-secret signed-url")])
+        self.assertIn("unclassified", output.getvalue())
+        self.assertNotIn("bearer-secret", output.getvalue())
+        self.assertNotIn("signed-url", output.getvalue())
+
+    def test_verification_error_reports_phase_without_network_error_text(self):
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["publish_ghcr.py", "--tag", "v0.1.0-beta.1"]), patch.object(publish, "verify_release", side_effect=rc.GitHubError("private-signed-url")), redirect_stderr(output):
+            self.assertEqual(publish.main(), 1)
+        self.assertIn("release provenance and payload verification", output.getvalue())
+        self.assertNotIn("private-signed-url", output.getvalue())
 
 
 if __name__ == "__main__":

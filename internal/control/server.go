@@ -13,9 +13,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/open-ott-play/ottplay-control-server/internal/config"
+	"github.com/open-ott-play/ottplay-control-server/internal/homeassistant"
+	"github.com/open-ott-play/ottplay-control-server/internal/television"
+	"github.com/open-ott-play/ottplay-control-server/internal/wire"
 )
 
 const MaxBodyBytes = 16 * 1024
@@ -25,6 +29,44 @@ type entry struct {
 	id      string
 	data    json.RawMessage
 	expires time.Time
+	rpc     bool
+	// Bound at enqueue time; never trust a responding page's runtime identity.
+	screenshotRuntime       string
+	plexQueue               *plexQueueRequest
+	plexLibrary             *plexLibraryRequest
+	plexServers             *plexServersRequest
+	localMedia              *localMediaRequest
+	localBrowser            *localBrowserRequest
+	favorites               *favoritesRequest
+	favoritesTransfer       *favoritesTransferRequest
+	favoritesGlobal         *favoritesGlobalRequest
+	favoritesGlobalRecovery *favoritesGlobalRecoveryRequest
+	favoritesGlobalItems    *favoritesGlobalItemsRequest
+	torrentCatalog          *torrentCatalogRequest
+	torrentIndexer          *torrentIndexerRequest
+	handoff                 *handoffRequest
+	offlineProfile          *offlineProfileRequest
+	owner, permission       string
+	playbackOperation       string
+	relativeSeek            *relativeSeekRequest
+	inspect                 *inspectRequest
+	aspect                  *aspectRequest
+	mediaTracks             *mediaTracksRequest
+	multiview               *multiviewRequest
+	multiviewProbe          bool
+	multiviewRecoveryProbe  bool
+	notificationSettings    *notificationsRequest
+	playerSettings          *playerSettingsRequest
+	plexFolders             *plexFoldersRequest
+	settingsPatch           *settingsPatchRequest
+	perfCapture             *perfCaptureRequest
+	nativePlaybackCapture   *nativePlaybackCaptureRequest
+	playbackPreparation     *playbackPreparationRequest
+	commandActivity         *commandActivityRequest
+	vportalSettings         *vportalSettingsRequest
+	nativeProviderSettings  *nativeProviderSettingsRequest
+	category                *categoryRequest
+	randomPlay              *randomPlayRequest
 }
 type bucket struct {
 	start time.Time
@@ -43,24 +85,55 @@ func (b *bucket) allow(now time.Time, limit int) bool {
 }
 
 type device struct {
-	id       string
-	token    [32]byte
-	queue    []entry
-	lastSeen time.Time
-	rate     bucket
+	stateRate      bucket
+	id             string
+	token          [32]byte
+	queue          []entry
+	lastSeen       time.Time
+	rate           bucket
+	results        map[string]requestResult
+	resultChanged  chan struct{}
+	receiptWaiters int
+	notifications  notificationPresence
 }
 
 type Server struct {
-	mu                    sync.Mutex
-	admin                 [32]byte
-	devices               []*device
-	origins               map[string]bool
-	allowNull             bool
-	ttl                   time.Duration
-	maxPending, bytes     int
-	lastTS                float64
-	globalRate, adminRate bucket
-	now                   func() time.Time
+	playerState            *playerStateStore
+	playerStateEpoch       string
+	playerStateRate        bucket
+	registry               *deviceRegistry
+	registryGate           sync.RWMutex
+	registryView           atomic.Pointer[registrySnapshot]
+	started                time.Time
+	diagnostics            *diagnosticsState
+	mu                     sync.Mutex
+	admin                  [32]byte
+	operators              []*commandOperator
+	journal                *commandJournal
+	devices                []*device
+	origins                map[string]bool
+	allowNull              bool
+	ttl                    time.Duration
+	maxPending, bytes      int
+	resultBytes            int
+	requestAudit           []requestAuditEntry
+	lastTS                 float64
+	globalRate, adminRate  bucket
+	transportRate          bucket
+	transportSlots         chan struct{}
+	transportLarge         chan struct{}
+	now                    func() time.Time
+	discovery              *discovery
+	pairings               map[string]*pairing
+	pairTokens             map[string]string
+	pairRates              map[string]*bucket
+	publicRate, createRate bucket
+	approveRate            bucket
+	notificationStats      notificationCounters
+	homeAssistantStatus    func() homeassistant.Snapshot
+	televisions            televisionControl
+	televisionSlots        chan struct{}
+	notificationMedia      notificationMediaStore
 }
 
 func New(c config.Config) (*Server, error) {
@@ -68,12 +141,81 @@ func New(c config.Config) (*Server, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	s := &Server{admin: sha256.Sum256([]byte(c.AdminToken)), origins: make(map[string]bool), allowNull: c.AllowNullOrigin, ttl: time.Duration(c.CommandTTLSeconds) * time.Second, maxPending: c.MaxPendingPerDevice, now: time.Now}
+	tvs, err := television.New(c.Televisions)
+	if err != nil {
+		return nil, err
+	}
+	registry, err := openDeviceRegistry(c)
+	if err != nil {
+		return nil, err
+	}
+	active := c
+	var identities map[string]registryIdentity
+	if registry != nil {
+		identities, err = registryIdentities(c, registry.disk)
+		if err != nil {
+			registry.lock.Close()
+			return nil, err
+		}
+		if err = registryRevocationReserve(c, registry.disk, identities, time.Now()); err != nil {
+			registry.lock.Close()
+			return nil, err
+		}
+		if err = registry.pruneConfiguredClaims(time.Now()); err != nil {
+			registry.lock.Close()
+			return nil, err
+		}
+		active = registryActiveConfig(c, identities)
+	}
+	s := &Server{started: time.Now(), admin: sha256.Sum256([]byte(c.AdminToken)), origins: make(map[string]bool), allowNull: c.AllowNullOrigin, ttl: time.Duration(c.CommandTTLSeconds) * time.Second, maxPending: c.MaxPendingPerDevice, now: time.Now, transportSlots: make(chan struct{}, 16), transportLarge: make(chan struct{}, 1)}
+	s.televisions = tvs
+	s.televisionSlots = make(chan struct{}, 4)
+	s.configureOperators(c.Operators)
+	s.registry = registry
+	s.diagnostics, err = newDiagnostics(active)
+	if err != nil {
+		if registry != nil {
+			registry.lock.Close()
+		}
+		return nil, err
+	}
 	for _, origin := range c.AllowedOrigins {
 		s.origins[origin] = true
 	}
-	for _, d := range c.Devices {
+	for _, d := range active.Devices {
 		s.devices = append(s.devices, &device{id: d.ID, token: sha256.Sum256([]byte(d.Token))})
+	}
+	if registry != nil {
+		s.registryView.Store(&registrySnapshot{devices: s.devices, identities: identities})
+	}
+	if c.Discovery != nil {
+		s.discovery = newDiscovery(*c.Discovery)
+		s.pairings = make(map[string]*pairing)
+		s.pairTokens = make(map[string]string)
+		s.pairRates = make(map[string]*bucket)
+		for _, d := range c.Devices {
+			s.pairTokens[d.ID] = d.Token
+			s.pairRates[d.ID] = new(bucket)
+		}
+	}
+	s.journal, err = newCommandJournal(c.Journal)
+	if err != nil {
+		if registry != nil {
+			registry.lock.Close()
+		}
+		return nil, err
+	}
+	s.playerStateEpoch, err = registryRandom(16, false)
+	if err == nil {
+		s.playerState, err = openPlayerState(c.PlayerState)
+	}
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err := s.restorePlayerState(); err != nil {
+		_ = s.Close()
+		return nil, err
 	}
 	return s, nil
 }
@@ -110,13 +252,13 @@ func (s *Server) cors(w http.ResponseWriter, r *http.Request, methods string, de
 	}
 	for _, h := range strings.Split(r.Header.Get("Access-Control-Request-Headers"), ",") {
 		h = strings.ToLower(strings.TrimSpace(h))
-		if h != "" && h != "authorization" && h != "content-type" {
+		if h != "" && h != "authorization" && h != "content-type" && h != "idempotency-key" {
 			failure(w, 403, "preflight header is not allowed")
 			return false
 		}
 	}
 	w.Header().Set("Access-Control-Allow-Methods", strings.ReplaceAll(methods, ",", ", "))
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
 	w.Header().Set("Access-Control-Max-Age", "600")
 	w.WriteHeader(http.StatusNoContent)
 	return false
@@ -133,7 +275,7 @@ func (s *Server) authenticate(r *http.Request) (admin bool, d *device) {
 	}
 	hash := sha256.Sum256([]byte(token))
 	admin = subtle.ConstantTimeCompare(hash[:], s.admin[:]) == 1
-	for _, candidate := range s.devices {
+	for _, candidate := range s.currentDevices() {
 		if subtle.ConstantTimeCompare(hash[:], candidate.token[:]) == 1 {
 			d = candidate
 		}
@@ -161,11 +303,15 @@ func query(r *http.Request, allowed ...string) (url.Values, bool) {
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	return readLimitedBody(w, r, MaxBodyBytes)
+}
+
+func readLimitedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
 	if len(r.TransferEncoding) != 0 || r.Header.Get("Transfer-Encoding") != "" || r.Header.Get("Expect") != "" {
 		failure(w, 400, "unsupported request framing")
 		return nil, false
 	}
-	if r.ContentLength > MaxBodyBytes {
+	if r.ContentLength > limit {
 		failure(w, 413, "request body is too large")
 		return nil, false
 	}
@@ -174,7 +320,7 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 		failure(w, 415, "Content-Type must be application/json")
 		return nil, false
 	}
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		failure(w, 413, "cannot read bounded request body")
 		return nil, false
@@ -183,7 +329,13 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 }
 
 func (s *Server) expire(now time.Time) {
-	for _, d := range s.devices {
+	for _, d := range s.currentDevices() {
+		for id, result := range d.results {
+			if !now.Before(result.expires) {
+				s.resultBytes -= len(result.data)
+				delete(d.results, id)
+			}
+		}
 		kept := d.queue[:0]
 		for _, e := range d.queue {
 			if now.Before(e.expires) {
@@ -200,14 +352,66 @@ func (s *Server) expire(now time.Time) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if r.URL.Path == deviceTransportPath {
+		s.serveDeviceTransport(w, r)
+		return
+	}
 	path := strings.TrimRight(r.URL.Path, "/")
+	// The address a player tells the operator to open is a page, not an API
+	// route. It is answered before CORS and credentials because a browser
+	// opening it sends neither.
+	if path == "" || path == "/approve" {
+		if path == "" {
+			s.serveApprovalPage(w, r)
+			return
+		}
+		s.serveApprovalCode(w, r)
+		return
+	}
+	if path == "/api/device-registry" || strings.HasPrefix(path, "/api/device-registry/") {
+		s.serveDeviceRegistry(w, r, path)
+		return
+	}
+	if s.registry != nil && path != "/healthz" && path != "/readyz" && path != "/api/pairings" && path != "/api/pairings/approve" && !(path == playerStatePath && r.Method == http.MethodPost) {
+		s.registryGate.RLock()
+		defer s.registryGate.RUnlock()
+	}
+	if path == diagnosticsPrefix || strings.HasPrefix(path, diagnosticsPrefix+"/") {
+		s.serveDiagnostics(w, r, path)
+		return
+	}
 	methods := ""
 	switch path {
-	case "/healthz", "/readyz", "/api/devices", "/webhook/poll":
-		methods = "GET"
-	case "/api/webhook/commands":
+	case "/api/discovery", "/api/pairings", "/api/pairings/approve":
+		if s.discovery == nil {
+			failure(w, 404, "not found")
+			return
+		}
 		methods = "GET,POST"
-	case "/webhook/notify", "/api/webhook/commands/ack":
+		if path == "/api/pairings" {
+			methods = "GET,POST,DELETE"
+		}
+		if path == "/api/discovery" {
+			methods = "GET"
+		}
+		if path == "/api/pairings/approve" {
+			methods = "POST"
+		}
+	case "/healthz", "/readyz", "/api/devices", "/api/debug", "/api/operations", requestAuditPath, "/api/notifications", "/api/notifications/media", "/api/home-assistant/status", wire.LegacyPollPath:
+		methods = "GET"
+	case wire.CommandPath:
+		methods = "GET,POST"
+	case playerStatePath:
+		methods = "GET,POST"
+	case "/api/requests":
+		methods = "GET,POST"
+	case "/api/televisions":
+		methods = "GET,POST"
+	case televisionChannelsPath:
+		methods = "POST"
+	case "/api/responses":
+		methods = "POST"
+	case wire.LegacyNotifyPath, wire.AckPath:
 		methods = "POST"
 	default:
 		failure(w, 404, "not found")
@@ -217,7 +421,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if intendedMethod == http.MethodOptions {
 		intendedMethod = r.Header.Get("Access-Control-Request-Method")
 	}
-	deviceRoute := path == "/webhook/poll" || path == "/api/webhook/commands/ack" || (path == "/api/webhook/commands" && intendedMethod == http.MethodGet)
+	deviceRoute := path == televisionChannelsPath || (path == playerStatePath && intendedMethod == http.MethodPost) || path == "/api/notifications" || path == "/api/notifications/media" || path == "/api/responses" || path == wire.LegacyPollPath || path == wire.AckPath || (path == wire.CommandPath && intendedMethod == http.MethodGet)
+	if path == "/api/discovery" || (path == "/api/pairings" && (intendedMethod == "POST" || r.URL.Query().Has("id"))) {
+		deviceRoute = true
+	}
 	if !s.cors(w, r, methods, deviceRoute) {
 		return
 	}
@@ -227,6 +434,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/healthz" || path == "/readyz" {
+		// A registry publication must not stall liveness or a readiness reply.
+		// Readiness stays unavailable until publication admission is available.
+		if path == "/readyz" && s.registry != nil {
+			if !s.registryGate.TryRLock() {
+				failure(w, 503, "device registry update in progress")
+				return
+			}
+			defer s.registryGate.RUnlock()
+		}
+		if snapshot := s.registryView.Load(); path == "/readyz" && snapshot != nil && snapshot.unavailable {
+			failure(w, 503, "device registry requires recovery")
+			return
+		}
 		reply(w, 200, map[string]string{"status": "ok"})
 		return
 	}
@@ -234,28 +454,47 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	// Each configured player can use its full allowance without exhausting a
 	// smaller shared budget; unauthenticated traffic still has a fixed bound.
-	if !s.globalRate.allow(now, len(s.devices)*120+240) {
+	rateAllowed := false
+	if path == playerStatePath && r.Method == http.MethodPost {
+		rateAllowed = s.playerStateRate.allow(now, len(s.currentDevices())*60+120)
+	} else {
+		rateAllowed = s.globalRate.allow(now, len(s.currentDevices())*120+240)
+	}
+	if !rateAllowed {
 		s.mu.Unlock()
 		w.Header().Set("Retry-After", "60")
 		failure(w, 429, "request rate exceeded")
 		return
 	}
 	s.mu.Unlock()
+	if path == "/api/discovery" || path == "/api/pairings" || path == "/api/pairings/approve" {
+		s.bootstrap(w, r, path)
+		return
+	}
 	admin, d := s.authenticate(r)
-	if !admin && d == nil {
+	operator := s.commandOperator(r)
+	if operator != nil {
+		r = withOperator(r, operator)
+	}
+	if !admin && d == nil && operator == nil {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="ottplay-control"`)
 		failure(w, 401, "valid Bearer credentials are required")
 		return
 	}
-	requiresAdmin := path == "/api/devices" || (r.Method == "POST" && path != "/api/webhook/commands/ack")
-	if requiresAdmin != admin {
+	requiresAdmin := (path == playerStatePath && r.Method == http.MethodGet) || path == "/api/televisions" || path == "/api/home-assistant/status" || path == "/api/debug" || path == "/api/devices" || path == "/api/requests" || path == "/api/operations" || path == requestAuditPath || (r.Method == "POST" && path != wire.AckPath && path != "/api/responses" && path != playerStatePath && path != televisionChannelsPath)
+	operatorRoute := operator != nil && ((path == playerStatePath && r.Method == http.MethodGet) || path == "/api/home-assistant/status" || path == "/api/requests" || path == "/api/operations" || path == requestAuditPath || (r.Method == "POST" && (path == wire.CommandPath || path == wire.LegacyNotifyPath)))
+	if (!operatorRoute && requiresAdmin != admin) || (operator != nil && !operatorRoute) {
 		failure(w, 403, "credential role is not allowed")
 		return
 	}
 	s.mu.Lock()
 	allowed := false
-	if admin {
+	if operator != nil {
+		allowed = operator.rate.allow(now, 240)
+	} else if admin {
 		allowed = s.adminRate.allow(now, 240)
+	} else if path == playerStatePath && r.Method == http.MethodPost {
+		allowed = d.stateRate.allow(now, 60)
 	} else {
 		allowed = d.rate.allow(now, 120)
 	}
@@ -265,8 +504,48 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 429, "credential rate exceeded")
 		return
 	}
+	if path == playerStatePath {
+		s.servePlayerState(w, r, d)
+		return
+	}
+	if path == requestAuditPath {
+		s.serveRequestAudit(w, r, now)
+		return
+	}
+	if path == "/api/operations" {
+		s.operation(w, r)
+		return
+	}
+	if path == "/api/notifications" {
+		s.pollNotifications(w, r, d, now)
+		return
+	}
+	if path == "/api/notifications/media" {
+		s.serveNotificationMedia(w, r, d, now)
+		return
+	}
+	if path == "/api/home-assistant/status" {
+		s.notificationStatus(w, r, now)
+		return
+	}
+	if path == televisionChannelsPath {
+		s.serveTelevisionChannels(w, r, d)
+		return
+	}
+	if path == "/api/televisions" {
+		s.serveTelevisions(w, r)
+		return
+	}
 	if path == "/api/devices" {
 		s.list(w, r, now)
+		return
+	}
+	if path == "/api/debug" {
+		s.debug(w, r, now)
+		return
+	}
+	if path == "/api/requests" || path == "/api/responses" {
+		s.requests(w, r, d, now, path)
 		return
 	}
 	q, ok := query(r, "device_id", "delivery")
@@ -274,8 +553,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "unsupported query parameters")
 		return
 	}
-	if admin {
-		for _, candidate := range s.devices {
+	if admin || operator != nil {
+		for _, candidate := range s.currentDevices() {
 			if candidate.id == q.Get("device_id") {
 				d = candidate
 			}
@@ -288,7 +567,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		failure(w, 403, "device_id does not match credentials")
 		return
 	}
-	if path == "/api/webhook/commands/ack" {
+	if path == wire.AckPath {
 		s.ack(w, r, d, now)
 		return
 	}
@@ -304,6 +583,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, d *device, now time.Time) {
+	key := r.Header.Get("Idempotency-Key")
+	if len(r.Header.Values("Idempotency-Key")) > 1 || (key != "" && !operationKey.MatchString(key)) {
+		failure(w, 400, "invalid operation key")
+		return
+	}
 	b, ok := readBody(w, r)
 	if !ok {
 		return
@@ -313,12 +597,18 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, d *device, now 
 		failure(w, 400, err.Error())
 		return
 	}
+	permission := commandAction("command", m)
+	if !allowedCommand(r, d, permission) {
+		failure(w, 403, "command scope is not allowed")
+		return
+	}
 	var random [16]byte
 	if _, err = rand.Read(random[:]); err != nil {
 		failure(w, 503, "cannot create command identifier")
 		return
 	}
 	id := hex.EncodeToString(random[:])
+	canonical, _ := json.Marshal(m)
 	// Retention starts after the bounded request body has been received and checked.
 	now = s.now()
 	s.mu.Lock()
@@ -332,13 +622,20 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, d *device, now 
 	expires := now.Add(s.ttl)
 	m["expires_at"], _ = json.Marshal(float64(expires.UnixNano()) / 1e9)
 	data, _ := json.Marshal(m)
-	if len(d.queue) >= s.maxPending || s.bytes+len(data) > MaxQueueBytes {
+	if (len(d.queue) >= s.maxPending || s.bytes+len(data) > MaxQueueBytes) && !s.hasOperation(r, key, now) {
 		s.mu.Unlock()
 		failure(w, 429, "command queue is full")
 		return
 	}
+	if key != "" {
+		replay, ok := s.startOperation(w, r, d, permission, key, id, canonical, now, expires)
+		if replay || !ok {
+			s.mu.Unlock()
+			return
+		}
+	}
 	s.lastTS = ts
-	d.queue = append(d.queue, entry{id: id, data: data, expires: expires})
+	d.queue = append(d.queue, entry{id: id, data: data, expires: expires, owner: requestOwner(r), permission: permission})
 	s.bytes += len(data)
 	s.mu.Unlock()
 	reply(w, 202, map[string]any{"status": "queued", "id": id, "ts": ts, "expires_at": float64(expires.UnixNano()) / 1e9})
@@ -347,9 +644,29 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, d *device, now 
 func (s *Server) poll(w http.ResponseWriter, d *device, now time.Time, ack bool) {
 	s.mu.Lock()
 	s.expire(now)
-	d.lastSeen = now
+	if now.After(d.lastSeen) {
+		d.lastSeen = now
+	}
 	commands := make([]json.RawMessage, 0, len(d.queue))
+	// kept retains RPC entries only for legacy delivery. Ack delivery does not
+	// drain the queue, so that slice would be discarded. requests is part of the
+	// ack JSON only; legacy responses are the command array.
+	var requests []json.RawMessage
+	var kept []entry
+	if ack {
+		requests = make([]json.RawMessage, 0)
+	} else {
+		kept = make([]entry, 0, len(d.queue))
+	}
 	for _, e := range d.queue {
+		if e.rpc {
+			if ack {
+				requests = append(requests, e.data)
+			} else {
+				kept = append(kept, e)
+			}
+			continue
+		}
 		commands = append(commands, e.data)
 		if !ack {
 			s.bytes -= len(e.data)
@@ -357,17 +674,17 @@ func (s *Server) poll(w http.ResponseWriter, d *device, now time.Time, ack bool)
 	}
 	if !ack {
 		clear(d.queue)
-		d.queue = nil
+		d.queue = kept
 	}
 	s.mu.Unlock()
 	if ack {
-		reply(w, 200, map[string]any{"commands": commands, "server_time": float64(now.UnixNano()) / 1e9})
+		reply(w, 200, map[string]any{"commands": commands, "requests": requests, "request_protocol": 1, "server_time": float64(now.UnixNano()) / 1e9, "player_state": s.playerStateAdvertisement()})
 	} else {
 		reply(w, 200, commands)
 	}
 }
 
-var commandID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var commandID = regexp.MustCompile(wire.ServerCommandIdPattern)
 
 func (s *Server) ack(w http.ResponseWriter, r *http.Request, d *device, now time.Time) {
 	b, ok := readBody(w, r)
@@ -376,7 +693,7 @@ func (s *Server) ack(w http.ResponseWriter, r *http.Request, d *device, now time
 	}
 	m, err := decodeObject(b)
 	var ids []string
-	if err != nil || len(m) != 1 || string(m["ids"]) == "null" || json.Unmarshal(m["ids"], &ids) != nil || len(ids) > 50 {
+	if err != nil || len(m) != 1 || string(m["ids"]) == "null" || json.Unmarshal(m["ids"], &ids) != nil || len(ids) > wire.AckBatchMax {
 		failure(w, 400, "ids must be an array of at most 50 command ids")
 		return
 	}
@@ -390,11 +707,26 @@ func (s *Server) ack(w http.ResponseWriter, r *http.Request, d *device, now time
 	}
 	s.mu.Lock()
 	s.expire(now)
-	d.lastSeen = now
+	if now.After(d.lastSeen) {
+		d.lastSeen = now
+	}
+	acknowledged := map[string]bool{}
+	for _, e := range d.queue {
+		if set[e.id] && !e.rpc {
+			acknowledged[e.id] = true
+		}
+	}
+	// Persist the whole batch before removing any queue entries. Separate saves
+	// could publish only some outcomes if a later write in the batch fails.
+	if err := s.journal.finish(acknowledged, "acknowledged", "", now); err != nil {
+		s.mu.Unlock()
+		failure(w, 503, "command outcome could not be retained")
+		return
+	}
 	kept := d.queue[:0]
 	removed := 0
 	for _, e := range d.queue {
-		if set[e.id] {
+		if set[e.id] && !e.rpc {
 			s.bytes -= len(e.data)
 			removed++
 		} else {
@@ -414,8 +746,8 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, now time.Time) {
 	}
 	s.mu.Lock()
 	s.expire(now)
-	devices := make([]map[string]any, 0, len(s.devices))
-	for _, d := range s.devices {
+	devices := make([]map[string]any, 0, len(s.currentDevices()))
+	for _, d := range s.currentDevices() {
 		var seen any
 		if !d.lastSeen.IsZero() {
 			seen = d.lastSeen.UTC().Format(time.RFC3339Nano)

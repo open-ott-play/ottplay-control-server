@@ -8,3 +8,7 @@
 *.oci.tar
 __pycache__/
 *.pyc
+node_modules/
+A*S.md
+
+AGENTS.md
