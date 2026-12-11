@@ -3,7 +3,8 @@
   "validation_workflows": [
     "ci.yml",
     "codeql.yml",
-    "dependency-review.yml"
+    "dependency-review.yml",
+    "toolkit-drift.yml"
   ],
   "artifact_pattern": "release-assets*",
   "local_checks": [
@@ -52,7 +53,7 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
+    "toolkit_revision": "28ff8fea84401c9b85446eafa3332af1b6d4f7db",
     "required_build_receipts": [
       "release-inputs-container.json",
       "release-inputs-darwin-amd64.json",
@@ -66,17 +67,45 @@
     ]
   },
   "change_scope": {
-    "documentation_paths": ["GOVERNANCE.md", "README.ar.md", "README.bn.md", "README.cs.md", "README.de.md", "README.es.md", "README.fa.md", "README.fr.md", "README.he.md", "README.hi.md", "README.id.md", "README.it.md", "README.ja.md", "README.ko.md", "README.nl.md", "README.pl.md", "README.pt.md", "README.ru.md", "README.th.md", "README.tr.md", "README.uk.md", "README.vi.md", "README.zh-Hans.md", "README.zh-Hant.md", "ROADMAP.md"],
+    "documentation_paths": [
+      "GOVERNANCE.md",
+      "README.ar.md",
+      "README.bn.md",
+      "README.cs.md",
+      "README.de.md",
+      "README.es.md",
+      "README.fa.md",
+      "README.fr.md",
+      "README.he.md",
+      "README.hi.md",
+      "README.id.md",
+      "README.it.md",
+      "README.ja.md",
+      "README.ko.md",
+      "README.nl.md",
+      "README.pl.md",
+      "README.pt.md",
+      "README.ru.md",
+      "README.th.md",
+      "README.tr.md",
+      "README.uk.md",
+      "README.vi.md",
+      "README.zh-Hans.md",
+      "README.zh-Hant.md",
+      "ROADMAP.md"
+    ],
     "required_paths": [
       "CHANGELOG.md"
     ],
-    "always_validate_workflows": ["dependency-review.yml"]
+    "always_validate_workflows": [
+      "dependency-review.yml"
+    ]
   },
   "nightly_cron": "52 5 * * *",
   "release_notes": "CHANGELOG.md",
   "fuzzing": {
-    "toolkit_ref": "3807731e436820adb0ea705d3e5d741012d60046"
+    "toolkit_ref": "28ff8fea84401c9b85446eafa3332af1b6d4f7db"
   },
-  "toolkit_revision": "5e413f80a4353d328b4529eae57992ac3987e2dd",
+  "toolkit_revision": "28ff8fea84401c9b85446eafa3332af1b6d4f7db",
   "single_entry_ci": true
 }
