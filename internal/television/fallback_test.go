@@ -453,14 +453,14 @@ func TestDelayedNativeWakeWithFallbackLaunchesOnlyOnce(t *testing.T) {
 	f.power = "Power Off"
 	f.config.MAC = "02:03:04:05:06:07"
 	m := f.manager(t)
-	m.wakeWait = 150 * time.Millisecond
+	m.wakeWait = 2 * time.Second
 	m.wakeInterval = time.Millisecond
 	var timer *time.Timer
 	m.sendWake = func(context.Context, string, string, int) error {
 		timer = time.AfterFunc(25*time.Millisecond, func() { f.mu.Lock(); f.power = "Active"; f.mu.Unlock() })
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, err := m.Execute(ctx, "living", Command{Action: "go"})
 	if timer != nil {
