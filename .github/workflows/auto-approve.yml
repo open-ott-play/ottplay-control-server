@@ -30,7 +30,7 @@ jobs:
       !github.event.pull_request.draft
     # Metadata only; the pinned helper never checks out or executes PR code.
     # Include the existing owned Renovate account; keep the automerge opt-in.
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-approve-reusable.yml@1d077a8e45b7003c4476d17c8ed23e14d761e6c2 # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-approve-reusable.yml@943d034ed9ec5ec92490f22e5cc7e6f9d244e1fd # main
     with:
       authors: '["4alvit","californiantiramisu","dependabot[bot]","renovate[bot]"]'
     secrets:
