@@ -53,7 +53,7 @@
         "value": "package"
       }
     ],
-    "toolkit_revision": "6340be591c49134cf3dbf4d00959ef54c6edb6eb",
+    "toolkit_revision": "83e3e723ee230c485d745bda3e75fcbd4d3eb8aa",
     "required_build_receipts": [
       "release-inputs-container.json",
       "release-inputs-darwin-amd64.json",
@@ -104,9 +104,9 @@
   "nightly_cron": "52 5 * * *",
   "release_notes": "CHANGELOG.md",
   "fuzzing": {
-    "toolkit_ref": "6340be591c49134cf3dbf4d00959ef54c6edb6eb"
+    "toolkit_ref": "83e3e723ee230c485d745bda3e75fcbd4d3eb8aa"
   },
-  "toolkit_revision": "6340be591c49134cf3dbf4d00959ef54c6edb6eb",
+  "toolkit_revision": "83e3e723ee230c485d745bda3e75fcbd4d3eb8aa",
   "single_entry_ci": true,
   "release_concurrency": {
     "queue": "single"
