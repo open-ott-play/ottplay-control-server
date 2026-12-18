@@ -39,7 +39,7 @@
       {
         "path": "ottplay-control-server-*.version.json",
         "format": "json",
-        "value": "package",
+        "value": "full",
         "field": "version"
       },
       {
