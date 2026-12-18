@@ -4,6 +4,12 @@
 
 ### Added
 
+- Add `ott PLAYER diag [--out DIRECTORY]` and `ott PLAYER diag --summary DIRECTORY`:
+  one read-only, redacted report of negotiated capabilities, the player's safe status,
+  a bounded typed command/playback timeline, and separately advertised passive native
+  playback, preparation, local source and provider observations. `--summary` reads a
+  saved report without credentials or a controller; typing `--out` writes private
+  evidence without overwriting an existing directory.
 - Add explicit `random --receipt [SEARCH]` for negotiated native catalog random
   version 2. Draw on the player from a complete category/search receipt, retain
   legacy safe-random semantics, and never replay or substitute a failed selection.
