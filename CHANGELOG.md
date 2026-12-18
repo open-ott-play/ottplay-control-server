@@ -160,6 +160,10 @@
   explicit uncertainty recovery. Source examples do not establish that matching
   CLI, controller and player components are installed.
 
+### Security
+
+- `diag` exports only redacted safe fields: credential-shaped keys are omitted and long text is bounded. It uses the ordinary read-only capabilities and status requests and adds no new credential, permission or playback mutation.
+
 ## [0.1.12]
 
 ### Fixed
