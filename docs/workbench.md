@@ -38,6 +38,8 @@ ott --json a1 inspect --view ui,media
 ott a1 inspect --view media --lane web --json
 ott a1 inspect --lane native --json
 ott a1 bundle --out ./a1-case
+ott a1 diag --out ./a1-diagnostics                 # redacted status, timeline and native evidence
+ott a1 diag --summary ./a1-diagnostics             # print a readable summary offline
 ott a1 test list
 ott a1 test run health --report ./a1-health
 ott -t 45 a1 test run media-progress --lane web --duration 5 --report ./a1-progress --json
@@ -48,7 +50,10 @@ ott server debug --json                                # controller process and 
 ```
 
 `doctor`, `inspect` and `debug` explain what could be observed; `health` tests management
-responsiveness; `media-progress` checks an already playing decoder. Neither
+responsiveness; `media-progress` checks an already playing decoder; `diag` captures one
+redacted report of the player's safe status, typed command and playback timeline, and the
+separately advertised passive native evidence, without changing playback. `diag --summary`
+reads a saved report without credentials or a controller. Neither
 scenario proves a visible picture or audible sound. See [lanes](#observations-and-lanes),
 [scenario verdicts](#fixed-scenarios), [bundle contents and exit codes](#bundles-and-machine-output),
 [offline verification](#verify-saved-evidence-offline) and

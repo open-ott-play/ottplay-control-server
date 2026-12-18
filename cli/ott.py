@@ -220,6 +220,8 @@ HELP = """ott [-c/--config FILE] [-t/--timeout SECONDS] [-j/--json] [--receipt] 
   ott NAME audit [REQUEST_ID] [-j]    read bounded controller ingress metadata; no player RPC
   ott NAME audit --activity [-j]      opt in to advertised native request-ID correlation
   ott NAME bundle --out DIRECTORY    save private, bounded diagnostic evidence
+  ott NAME diag [--out DIRECTORY]    capture redacted player diagnostics, timeline and native evidence
+  ott NAME diag --summary DIRECTORY  print a readable summary of saved diagnostics
   ott server debug [-j]               read controller process and queue counters
   ott NAME test list                 list fixed read-only diagnostic scenarios
   ott NAME test run health --report DIRECTORY
@@ -6447,12 +6449,14 @@ def print_player_help(data, name):
             print(f"  {prefix} inspect --view ui,media  — read interface and decoder state")
             print(f"  {prefix} watch --duration 30  — observe state and decoder progress over time")
             print(f"  {prefix} bundle --out DIR  — save diagnostic evidence")
+            print(f"  {prefix} diag [--out DIR]  — capture redacted status, timeline and native evidence")
             print(f"  {prefix} test run health --report DIR  — check observation lanes")
             print(f"  {prefix} test run media-progress --report DIR  — observe decoder progress")
         if "operation" in sections:
             print(f"  {prefix} operation REQUEST_ID  — inspect a recent operation")
     print_restart_reference(controls, name)
     print(f"Local diagnostic help: {prefix} test list")
+    print(f"  {prefix} diag [--out DIR]  — capture redacted status, timeline and supported native evidence")
     print(f"Request audit: {prefix} audit [REQUEST_ID] [-j]  — read bounded controller ingress metadata (requires updated controller)")
     if "command_activity_diagnostics" in controls:
         print(f"  {prefix} audit --activity [-j]  — correlate native activity by exact request ID")
@@ -8059,7 +8063,7 @@ def player_command_route(words):
         return "player_settings"
     if verb == "update" and (len(words) == 1 or words[1].casefold() not in ("status", "prepare", "install")):
         return "app_update"
-    if verb in ("doctor", "inspect", "operation", "bundle", "test", "debug", "dbg"):
+    if verb in ("doctor", "inspect", "operation", "bundle", "diag", "test", "debug", "dbg"):
         return "workbench"
     if verb == "load":
         return "preset"
@@ -8117,7 +8121,7 @@ def group_output_arguments(words, route, prepared, suffix):
             words[index] = expand(words[index], checkpoint=True, resume=parsed["mode"] == "resume")
     else:
         verb = words[0].casefold() if words else ""
-        flag = ("--out" if route == "performance" or (route == "workbench" and verb in ("bundle", "doctor", "debug", "dbg")) else
+        flag = ("--out" if route == "performance" or (route == "workbench" and verb in ("bundle", "diag", "doctor", "debug", "dbg")) else
                 "--report" if route == "workbench" and verb == "test" else None)
         if flag:
             # Match argparse's unambiguous long-option abbreviations and = form.

@@ -9,9 +9,18 @@ from pathlib import Path
 import re
 import time
 
-COMMANDS = frozenset(("doctor", "inspect", "operation", "bundle", "test", "debug", "dbg"))
+COMMANDS = frozenset(("doctor", "inspect", "operation", "bundle", "diag", "test", "debug", "dbg"))
 SAFE_INTEGER = 9007199254740991
 MAX_REPORT_BYTES = 256 * 1024
+DIAG_STATUS_FIELDS = ("uuid", "ready", "channels", "provider", "player", "preplay",
+                      "playback_failure", "command_activity", "video_evidence",
+                      "performance", "catalog", "provider_context", "row_guide")
+DIAG_SECTIONS = (
+    ("native_playback", lambda caps: caps.get("native_playback_diagnostics") == {"version": 1}),
+    ("preparation", lambda caps: caps.get("playback_preparation_diagnostics") == {"version": 1}),
+    ("local_source", lambda caps: caps.get("local_source_diagnostics") == {"version": 1}),
+    ("provider", lambda caps: "provider_diagnostics" in caps),
+)
 TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,96}\Z")
 REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 PHASES = "idle loading playing paused stopped ended error unknown".split()
@@ -733,6 +742,113 @@ class Workbench:
             results.append(self.observe_lane(name, section, deadline, logs, operation_id, debug_version))
         return results
 
+    def diag(self):
+        """One redacted status snapshot plus supported passive native evidence."""
+        receipts = []
+        raw = self.request(self.device, "capabilities", {}, self.deadline, receipts)
+        caps = self.api.capabilities_metadata(raw)
+        params = {"playback_failure_version": 3} if caps.get("playback_failure_versions") == [2, 3] else {}
+        raw_status = self.request(self.device, "status", params, self.deadline, receipts)
+        status = diag_status(raw_status)
+        diagnostics = {}
+        for name, supported in DIAG_SECTIONS:
+            if supported(caps) and self.deadline > time.monotonic():
+                diagnostics[name] = self.observe("web", name)[0]
+        return {"capabilities": caps, "status": status, "timeline": diag_timeline(raw_status),
+                "diagnostics": diagnostics, "requests": receipts}
+
+
+def diag_value(value, depth=0):
+    """Redact and bound a status value: no credential-shaped keys or long text."""
+    check(depth <= 6)
+    if isinstance(value, dict):
+        check(len(value) <= 64)
+        out = {}
+        for key, item in value.items():
+            check(isinstance(key, str) and 1 <= len(key) <= 64)
+            if any(part in key.casefold() for part in (
+                    "url", "uri", "token", "password", "secret", "credential",
+                    "path", "host", "address", "user")):
+                continue
+            out[key] = diag_value(item, depth + 1)
+        return out
+    if isinstance(value, list):
+        check(len(value) <= 128)
+        return [diag_value(item, depth + 1) for item in value]
+    if isinstance(value, str):
+        check(len(value) <= 512)
+        return value
+    check(value is None or isinstance(value, (bool, int, float)))
+    return value
+
+
+def diag_status(raw):
+    check(isinstance(raw, dict))
+    result = {field: diag_value(raw[field]) for field in DIAG_STATUS_FIELDS if field in raw}
+    check(isinstance(result.get("uuid"), str) and 1 <= len(result["uuid"]) <= 128)
+    check(isinstance(result.get("ready"), bool))
+    if "channels" in result:
+        check(isinstance(result["channels"], int) and not isinstance(result["channels"], bool)
+              and 0 <= result["channels"] <= SAFE_INTEGER)
+    return result
+
+
+def diag_timeline(status):
+    """Bounded typed events from the player's safe status; no free text or URLs."""
+    entries = []
+    activity = status.get("command_activity")
+    if isinstance(activity, dict) and isinstance(activity.get("entries"), list):
+        for row in activity["entries"][:16]:
+            if not isinstance(row, dict):
+                continue
+            entry = {"kind": "input"}
+            for key in ("age_ms", "sequence", "action", "result", "request_id"):
+                value = row.get(key)
+                if key == "action" and isinstance(value, str):
+                    entry["code"] = value
+                elif key in ("age_ms", "sequence") and isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    entry[key] = value
+                elif key in ("result", "request_id") and isinstance(value, str):
+                    entry[key] = value
+            entries.append(entry)
+    preplay = status.get("preplay")
+    if isinstance(preplay, dict):
+        entry = {"kind": "playback"}
+        phase = preplay.get("phase")
+        if isinstance(phase, str):
+            entry["code"] = phase
+        failure = preplay.get("last_failure")
+        if isinstance(failure, str):
+            entry["result"] = failure
+        elapsed = preplay.get("phase_elapsed_ms")
+        if isinstance(elapsed, int) and not isinstance(elapsed, bool) and elapsed >= 0:
+            entry["age_ms"] = elapsed
+        if len(entry) > 1:
+            entries.append(entry)
+    entries.sort(key=lambda row: row.get("age_ms", 0), reverse=True)
+    return entries[:24]
+
+
+def print_diag_summary(result):
+    print("Diagnostics captured: " + str(result.get("completed_at", "unknown")))
+    status = result.get("status", {})
+    print("Player: " + str(status.get("uuid", "unknown")) + "; ready="
+          + str(status.get("ready", "unknown")).lower() + "; channels=" + str(status.get("channels", "?")))
+    capabilities = result.get("capabilities", {})
+    markers = [key for key in ("native_playback_diagnostics", "playback_preparation_diagnostics",
+                              "local_source_diagnostics", "provider_diagnostics",
+                              "native_playback_capture", "playback_failure_versions")
+               if key in capabilities]
+    print("Capabilities: " + (", ".join(markers) if markers else "none reported") + ".")
+    timeline = result.get("timeline", [])
+    print("Timeline events: " + str(len(timeline)) + ".")
+    for row in timeline[:8]:
+        print("  " + row.get("kind", "event") + ": " + str(row.get("code", "unknown"))
+              + " (" + str(row.get("age_ms", "?")) + " ms)")
+    for name, row in sorted((result.get("diagnostics") or {}).items()):
+        print("  " + name + ": " + row.get("status", "unknown")
+              + (" (" + row["reason"] + ")" if row.get("reason") else "") + ".")
+
 
 def health_verdict(observations):
     failed, unknown = False, False
@@ -960,6 +1076,9 @@ def arguments(words, json_output):
         parser.add_argument("operation_id")
     elif command == "bundle":
         parser.add_argument("--out", required=True)
+    elif command == "diag":
+        parser.add_argument("--out", help="save the redacted diagnostics report in a new private directory")
+        parser.add_argument("--summary", help="print a readable summary of a saved diagnostics report")
     elif command == "test":
         parser.add_argument("action", choices=("list", "run"))
         parser.add_argument("scenario", nargs="?", choices=("health", "media-progress"))
@@ -980,6 +1099,8 @@ def arguments(words, json_output):
         views = parsed.view.split(",")
         if not views or len(set(views)) != len(views) or any(view not in ("ui", "media") for view in views):
             raise ObservationError("invalid_arguments")
+    if command == "diag" and parsed.out and parsed.summary:
+        raise ObservationError("invalid_arguments")
     if command == "test":
         if (parsed.action == "run" and (not parsed.scenario or not parsed.report)
                 or parsed.action == "list" and (parsed.scenario or parsed.report)
@@ -1107,6 +1228,14 @@ def run(api, client, device, words, timeout, json_output=False):
             result["evaluator"] = "local-source-v1"
         result["tooling"] = {"workbench_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                              "cli_sha256": hashlib.sha256(Path(api.__file__).read_bytes()).hexdigest()}
+        if command == "diag" and args.summary:
+            path = Path(args.summary).expanduser()
+            if path.is_dir():
+                path = path / "result.json"
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            check(isinstance(saved, dict))
+            print_diag_summary(saved)
+            return 0
         if command == "test" and args.action == "list":
             result.update(verdict="observed", scenarios=[
                 {"name": "health", "read_only": True, "checks": "management observations; native WebView responsiveness"},
@@ -1152,6 +1281,12 @@ def run(api, client, device, words, timeout, json_output=False):
                               duration_seconds=args.duration, observations=before, final_observations=after,
                               sample_interval_seconds={"min": sample_interval[0], "max": sample_interval[1]},
                               evidence_level="decoder_progress_only")
+            elif command == "diag":
+                result["evaluator"] = "diag-v1"
+                data = bench.diag()
+                result.update(verdict="observed", capabilities=data["capabilities"], status=data["status"],
+                              timeline=data["timeline"], diagnostics=data["diagnostics"],
+                              requests=data["requests"])
             else:
                 final_deadline = bench.deadline
                 if command == "bundle" and args.lane != "native":
@@ -1192,7 +1327,7 @@ def run(api, client, device, words, timeout, json_output=False):
                                     row["data"].pop(section, None)
                 result.update(verdict=verdict, observations=observations)
             result["completed_at"] = now()
-            output = args.out if command == "bundle" or provider_mode else args.report if command == "test" else None
+            output = args.out if command in ("bundle", "diag") or provider_mode else args.report if command == "test" else None
             if output:
                 try:
                     result["report_directory"] = write_report(output, result)
@@ -1245,6 +1380,8 @@ def run(api, client, device, words, timeout, json_output=False):
             print("Report: " + result["report_directory"])
         if result.get("report_error"):
             print("Report error: " + result["report_error"]["reason"])
+        if command == "diag" and "status" in result:
+            print_diag_summary(result)
         if command in ("doctor", "inspect", "operation", "debug") and not provider_mode and not native_playback_mode and not local_source_mode and not preparation_mode:
             print(encoded(result).decode("utf-8"), end="")
     return 1 if result.get("report_error") else {"observed": 0, "pass": 0, "fail": 2, "unknown": 3, "error": 1}[result["verdict"]]
