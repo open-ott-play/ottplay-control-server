@@ -9,6 +9,14 @@
 
 No player, controller or wire behaviour changes in this patch: the published bytes differ from 0.1.13 only in the vendored CI files listed above.
 
+### Upgrade
+
+Install the 0.1.14 assets the same way 0.1.13 was installed. No configuration field, checkpoint, ledger or wire contract changed, so an existing installation keeps working without migration and can stay on 0.1.13 until a release that changes behaviour is available.
+
+### Security
+
+No advisory is addressed and no dependency pin moves in this patch; the reviewed release-publisher, signer and SBOM settings are the ones 0.1.13 shipped.
+
 ## [0.1.13]
 
 ### Added
