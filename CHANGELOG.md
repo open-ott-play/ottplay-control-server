@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.14] - 2026-12-20
+
+### Changed
+
+- Re-render the vendored toolkit pin in waves from 519b64d2 to cb4d137b (#376, #377, #378, #379, #381, #382, #383, #384).
+- Stop an ignore wildcard from hiding real documents (#380).
+
+No player, controller or wire behaviour changes in this patch: the published bytes differ from 0.1.13 only in the vendored CI files listed above.
+
 ## [0.1.13]
 
 ### Added
