@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.14] - 2026-12-20
+
+### Changed
+
+- Re-render the vendored toolkit pin in waves from 519b64d2 to cb4d137b (#376, #377, #378, #379, #381, #382, #383, #384).
+- Stop an ignore wildcard from hiding real documents (#380).
+
+No player, controller or wire behaviour changes in this patch: the published bytes differ from 0.1.13 only in the vendored CI files listed above.
+
+### Upgrade
+
+Install the 0.1.14 assets the same way 0.1.13 was installed. No configuration field, checkpoint, ledger or wire contract changed, so an existing installation keeps working without migration and can stay on 0.1.13 until a release that changes behaviour is available.
+
+### Security
+
+No advisory is addressed and no dependency pin moves in this patch; the reviewed release-publisher, signer and SBOM settings are the ones 0.1.13 shipped.
+
 ## [0.1.13]
 
 ### Added
