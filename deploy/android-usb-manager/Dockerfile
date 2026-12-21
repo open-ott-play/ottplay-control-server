@@ -1,4 +1,4 @@
-FROM python:3.15.3-slim-trixie@sha256:fd698d23392d9b50163cb9b688dd99d3efeffbbfcc652804bbdf881ded8bb377
+FROM python:3.15.3-slim-trixie@sha256:82b100fe5a2c095d1a0fa420414f8a0aff2703543f886fa20938c1b75aceeb20
 RUN nice -n 10 apt-get update && nice -n 10 apt-get upgrade -y \
     && nice -n 10 apt-get install -y --no-install-recommends adb ca-certificates \
     && rm -rf /var/lib/apt/lists/*
