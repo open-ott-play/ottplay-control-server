@@ -37,7 +37,7 @@ jobs:
       contains(fromJSON('["4alvit","californiantiramisu","dependabot[bot]","renovate[bot]"]'), github.event.pull_request.user.login) &&
       contains(github.event.pull_request.labels.*.name, 'automerge') &&
       !github.event.pull_request.draft
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@e85d150a3c4fea8c1767a56246eacae02ef53baf # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@9b25982f1a5ce8f9e99efa08d28ac5f276a47036 # main
     with:
       reviewed-merge: true
       reviewed-single-pass: true
@@ -57,7 +57,7 @@ jobs:
     concurrency:
       group: automerge-reviewed-recovery-${{ github.repository }}
       cancel-in-progress: false
-    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@e85d150a3c4fea8c1767a56246eacae02ef53baf # main
+    uses: victron-venus/venus-os-ci-toolkit/.github/workflows/auto-merge.yml@9b25982f1a5ce8f9e99efa08d28ac5f276a47036 # main
     with:
       reviewed-merge: true
       reviewed-single-pass: true
