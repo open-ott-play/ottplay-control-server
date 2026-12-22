@@ -284,7 +284,6 @@ def result_metadata(api, raw, device, action, params=None):
     require(api, action != "channel_current" or "channel" in result, mutating)
     require(api, action != "apps" or "apps" in result, mutating)
     require(api, action != "inputs" or "inputs" in result, mutating)
-    require(api, action != "app" or ("state" in result and "app_id" in result["state"]), mutating)
     require(api, action != "status" or bool(result.get("state")), mutating)
     require(api, action != "pair" or "pairing" in result, mutating)
     if result["outcome"] == "confirmed":

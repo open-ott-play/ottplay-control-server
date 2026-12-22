@@ -709,11 +709,24 @@ func (s *session) execute(ctx context.Context, c config.Television, cmd Command,
 			return err
 		}
 		r.Outcome = "accepted"
-		if p, err := s.rpc(ctx, getApp, nil, false); err == nil {
-			app := stringField(p, "appId", 256)
-			r.State = &State{Power: "on", AppID: app}
-			if app == id {
-				r.Outcome = "confirmed"
+		// App launch is asynchronous. Read the foreground app back a few times
+		// within the caller's deadline before reporting accepted.
+		for range 12 {
+			if p, readErr := s.rpc(ctx, getApp, nil, false); readErr == nil {
+				if app := stringField(p, "appId", 256); app != "" {
+					r.State = &State{Power: "on", AppID: app}
+					if app == id {
+						r.Outcome = "confirmed"
+						return nil
+					}
+				}
+			}
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
 			}
 		}
 		return nil
