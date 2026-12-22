@@ -37,6 +37,8 @@ type tvFixture struct {
 	requests     []tvRequest
 	volume       int
 	muted        bool
+	backlight    int
+	alertSetting string
 	power        string
 	app          string
 	hook         func(*websocket.Conn, tvRequest) bool
@@ -64,7 +66,7 @@ func respond(conn *websocket.Conn, request tvRequest, payload any) {
 
 func newTV(t *testing.T, secure bool) *tvFixture {
 	t.Helper()
-	f := &tvFixture{volume: 11, power: "Active", app: "de.benzac.msx"}
+	f := &tvFixture{volume: 11, backlight: 70, power: "Active", app: "de.benzac.msx"}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -132,6 +134,28 @@ func newTV(t *testing.T, secure bool) *tvFixture {
 				f.app = "com.webos.app.browser"
 			case getApps:
 				p["launchPoints"] = []any{}
+			case getPicture:
+				p["settings"] = map[string]any{"backlight": strconv.Itoa(f.backlight)}
+			case setPicture:
+				settings, _ := req.Payload["settings"].(map[string]any)
+				value, _ := settings["backlight"].(string)
+				n, err := strconv.Atoi(value)
+				if err != nil {
+					t.Errorf("invalid backlight write %v", req.Payload)
+				}
+				f.backlight = n
+			case createAlert:
+				close, _ := req.Payload["onclose"].(map[string]any)
+				params, _ := close["params"].(map[string]any)
+				settings, _ := params["settings"].(map[string]any)
+				f.alertSetting, _ = settings["backlight"].(string)
+				p["alertId"] = "fixture-alert"
+			case closeAlert:
+				if req.Payload["alertId"] != "fixture-alert" || f.alertSetting == "" {
+					t.Errorf("invalid closeAlert %v", req.Payload)
+				}
+				f.backlight, _ = strconv.Atoi(f.alertSetting)
+				f.alertSetting = ""
 			default:
 				t.Errorf("unexpected endpoint %q", endpoint)
 			}
@@ -236,6 +260,56 @@ func TestNativeStatusVolumeMuteAndLaunch(t *testing.T) {
 	r, err = m.Execute(ctx, "living", Command{Action: "go"})
 	if err != nil || r.Outcome != "confirmed" || r.State.AppID != f.config.AppID || f.count(launchApp) != 1 {
 		t.Fatalf("go=%+v error=%v", r, err)
+	}
+}
+
+func TestBacklightReadWriteDeltaAndAlertFallback(t *testing.T) {
+	f := newTV(t, false)
+	m := f.manager(t)
+	ctx := context.Background()
+	if !strings.Contains(strings.Join(m.Binding("living").Capabilities, ","), "backlight") {
+		t.Fatal("backlight capability missing")
+	}
+	r, err := m.Execute(ctx, "living", Command{Action: "backlight"})
+	if err != nil || r.Outcome != "confirmed" || r.State == nil || r.State.Backlight == nil || *r.State.Backlight != 70 {
+		t.Fatalf("read=%+v error=%v", r, err)
+	}
+	for _, test := range []struct {
+		cmd Command
+		got int
+	}{
+		{Command{Action: "backlight", Backlight: intPointer(40)}, 40},
+		{Command{Action: "backlight", BacklightDelta: intPointer(100)}, 100},
+		{Command{Action: "backlight", BacklightDelta: intPointer(-100)}, 0},
+		{Command{Action: "backlight", BacklightDelta: intPointer(5)}, 5},
+	} {
+		r, err = m.Execute(ctx, "living", test.cmd)
+		if err != nil || r.Outcome != "confirmed" || *r.State.Backlight != test.got {
+			t.Fatalf("backlight=%+v error=%v", r, err)
+		}
+	}
+	// A direct write rejected with 401 must use the alert path instead.
+	f.hook = func(conn *websocket.Conn, req tvRequest) bool {
+		if req.URI == "ssap://"+setPicture {
+			_ = sendJSON(conn, map[string]any{"id": req.ID, "type": "error", "error": "401 insufficient permissions"})
+			return true
+		}
+		return false
+	}
+	r, err = m.Execute(ctx, "living", Command{Action: "backlight", Backlight: intPointer(55)})
+	if err != nil || r.Outcome != "confirmed" || *r.State.Backlight != 55 || f.count(createAlert) != 1 || f.count(closeAlert) != 1 {
+		t.Fatalf("alert fallback=%+v error=%v", r, err)
+	}
+	for _, cmd := range []Command{
+		{Action: "backlight", Backlight: intPointer(101)},
+		{Action: "backlight", BacklightDelta: intPointer(0)},
+		{Action: "backlight", BacklightDelta: intPointer(-101)},
+		{Action: "backlight", Backlight: intPointer(10), BacklightDelta: intPointer(1)},
+		{Action: "backlight", Backlight: intPointer(10), Volume: intPointer(5)},
+		{Action: "volume", Backlight: intPointer(10)},
+	} {
+		_, err = m.Execute(ctx, "living", cmd)
+		assertCode(t, err, "invalid_command", false)
 	}
 }
 

@@ -30,6 +30,12 @@ const (
 	turnOff   = "system/turnOff"
 	launchApp = "system.launcher/launch"
 	openURL   = "system.launcher/open"
+
+	getPicture     = "settings/getSystemSettings"
+	setPicture     = "settings/setSystemSettings"
+	createAlert    = "system.notifications/createAlert"
+	closeAlert     = "system.notifications/closeAlert"
+	lunaSetPicture = "luna://com.webos.settingsservice/setSystemSettings"
 )
 
 type session struct {
@@ -334,6 +340,88 @@ func (s *session) powerState(ctx context.Context) (*State, error) {
 	return state, nil
 }
 
+func pictureLevel(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		n, err := strconv.Atoi(strings.TrimSpace(text))
+		return n, err == nil && n >= 0 && n <= 100
+	}
+	var number int
+	if json.Unmarshal(raw, &number) == nil {
+		return number, number >= 0 && number <= 100
+	}
+	return 0, false
+}
+
+func (s *session) backlight(ctx context.Context) (*int, error) {
+	p, err := s.rpc(ctx, getPicture, map[string]any{"category": "picture", "keys": []string{"backlight"}}, false)
+	if err != nil {
+		return nil, err
+	}
+	if settings, ok := p["settings"]; ok {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(settings, &fields) != nil {
+			return nil, failure("protocol_error")
+		}
+		if n, ok := pictureLevel(fields["backlight"]); ok {
+			return &n, nil
+		}
+	}
+	if n, ok := pictureLevel(p["backlight"]); ok {
+		return &n, nil
+	}
+	return nil, failure("unsupported")
+}
+
+// setBacklight writes the OLED light level. A direct picture write normally
+// lacks WRITE_SETTINGS on an unsigned pairing, so a rejected direct call falls
+// back to the webOS notification alert that executes the same luna call with
+// the television's own permissions.
+func (s *session) setBacklight(ctx context.Context, value int) error {
+	settings := map[string]any{"backlight": strconv.Itoa(value)}
+	_, err := s.rpc(ctx, setPicture, map[string]any{"category": "picture", "settings": settings}, false)
+	if err == nil {
+		s.mutationAttempted = true
+		return nil
+	}
+	var e *Error
+	if !errors.As(err, &e) || (e.Code != "command_rejected" && e.Code != "unsupported") {
+		s.mutationAttempted = true
+		return err
+	}
+	params := map[string]any{"category": "picture", "settings": settings}
+	alert := map[string]any{
+		"message": " ",
+		"buttons": []map[string]any{{"label": "", "onClick": lunaSetPicture, "params": params}},
+		"onclose": map[string]any{"uri": lunaSetPicture, "params": params},
+		"onfail":  map[string]any{"uri": lunaSetPicture, "params": params},
+	}
+	p, err := s.rpc(ctx, createAlert, alert, false)
+	if err != nil {
+		return err
+	}
+	alertID := stringField(p, "alertId", 128)
+	if alertID == "" {
+		var number json.Number
+		if json.Unmarshal(p["alertId"], &number) != nil || number == "" || len(number.String()) > 128 {
+			return failure("protocol_error")
+		}
+		alertID = number.String()
+	}
+	if _, err = s.rpc(ctx, closeAlert, map[string]any{"alertId": alertID}, true); err != nil {
+		// Some firmware closes the alert without a reply. The caller verifies
+		// the observed level, so a silent close is not treated as a failure.
+		if errors.As(err, &e) && e.Code == "deadline" {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 func (s *session) state(ctx context.Context) (*State, error) {
 	state, err := s.powerState(ctx)
 	if err != nil {
@@ -390,6 +478,36 @@ func (s *session) execute(ctx context.Context, c config.Television, cmd Command,
 		if state, err := s.volume(ctx); err == nil {
 			r.State = state
 			if *state.Volume == level {
+				r.Outcome = "confirmed"
+			}
+		}
+		return nil
+	case "backlight":
+		current, err := s.backlight(ctx)
+		if cmd.Backlight == nil && cmd.BacklightDelta == nil {
+			if err != nil {
+				return err
+			}
+			r.State = &State{Power: "unknown", Backlight: current}
+			r.Outcome = "confirmed"
+			return nil
+		}
+		var level int
+		if cmd.Backlight != nil {
+			level = *cmd.Backlight
+		} else {
+			if err != nil {
+				return err
+			}
+			level = max(0, min(100, *current+*cmd.BacklightDelta))
+		}
+		if err = s.setBacklight(ctx, level); err != nil {
+			return err
+		}
+		r.Outcome = "accepted"
+		if observed, readErr := s.backlight(ctx); readErr == nil {
+			r.State = &State{Power: "unknown", Backlight: observed}
+			if *observed == level {
 				r.Outcome = "confirmed"
 			}
 		}
