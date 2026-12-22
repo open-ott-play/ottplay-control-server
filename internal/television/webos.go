@@ -14,22 +14,25 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/open-ott-play/ottplay-control-server/internal/config"
 )
 
 const (
-	getPower  = "com.webos.service.tvpower/power/getPowerState"
-	getApp    = "com.webos.applicationManager/getForegroundAppInfo"
-	getApps   = "com.webos.applicationManager/listLaunchPoints"
-	getVolume = "audio/getVolume"
-	getMute   = "audio/getStatus"
-	setVolume = "audio/setVolume"
-	setMute   = "audio/setMute"
-	turnOff   = "system/turnOff"
-	launchApp = "system.launcher/launch"
-	openURL   = "system.launcher/open"
+	getPower    = "com.webos.service.tvpower/power/getPowerState"
+	getApp      = "com.webos.applicationManager/getForegroundAppInfo"
+	getApps     = "com.webos.applicationManager/listLaunchPoints"
+	getInputs   = "tv/getExternalInputList"
+	switchInput = "tv/switchInput"
+	getVolume   = "audio/getVolume"
+	getMute     = "audio/getStatus"
+	setVolume   = "audio/setVolume"
+	setMute     = "audio/setMute"
+	turnOff     = "system/turnOff"
+	launchApp   = "system.launcher/launch"
+	openURL     = "system.launcher/open"
 
 	getPicture     = "settings/getSystemSettings"
 	setPicture     = "settings/setSystemSettings"
@@ -422,6 +425,120 @@ func (s *session) setBacklight(ctx context.Context, value int) error {
 	return nil
 }
 
+func normalName(value string) string {
+	var b strings.Builder
+	for _, ch := range strings.ToLower(strings.TrimSpace(value)) {
+		if unicode.IsLetter(ch) || unicode.IsDigit(ch) {
+			b.WriteRune(ch)
+		}
+	}
+	return b.String()
+}
+
+func (s *session) launchPoints(ctx context.Context) ([]App, error) {
+	p, err := s.rpc(ctx, getApps, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	var list []map[string]json.RawMessage
+	if json.Unmarshal(p["launchPoints"], &list) != nil || list == nil || len(list) > 512 {
+		return nil, failure("protocol_error")
+	}
+	apps := make([]App, 0, len(list))
+	for _, item := range list {
+		id := stringField(item, "id", 256)
+		title := stringField(item, "title", 160)
+		if id != "" {
+			apps = append(apps, App{ID: id, Title: title})
+		}
+	}
+	return apps, nil
+}
+
+func matchApp(apps []App, query string) (string, error) {
+	wanted := strings.TrimSpace(query)
+	for _, app := range apps {
+		if app.ID == wanted {
+			return app.ID, nil
+		}
+	}
+	normalized := normalName(wanted)
+	if normalized == "" {
+		return "", failure("app_not_configured")
+	}
+	matches := map[string]bool{}
+	for _, app := range apps {
+		if strings.EqualFold(app.ID, wanted) || strings.EqualFold(strings.TrimSpace(app.Title), wanted) || normalName(app.Title) == normalized || normalName(app.ID) == normalized {
+			matches[app.ID] = true
+		}
+	}
+	if len(matches) == 1 {
+		for id := range matches {
+			return id, nil
+		}
+	}
+	if len(matches) > 1 {
+		return "", failure("app_ambiguous")
+	}
+	return "", failure("app_not_configured")
+}
+
+func (s *session) externalInputs(ctx context.Context) ([]Input, error) {
+	p, err := s.rpc(ctx, getInputs, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	var list []map[string]json.RawMessage
+	if json.Unmarshal(p["devices"], &list) != nil || list == nil || len(list) > 64 {
+		return nil, failure("protocol_error")
+	}
+	inputs := make([]Input, 0, len(list))
+	seen := map[string]bool{}
+	for _, item := range list {
+		id := stringField(item, "id", 256)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		label := stringField(item, "label", 160)
+		if label == "" {
+			label = id
+		}
+		input := Input{ID: id, Label: label}
+		var connected *bool
+		if json.Unmarshal(item["connected"], &connected) == nil && connected != nil {
+			input.Connected = connected
+		}
+		inputs = append(inputs, input)
+	}
+	return inputs, nil
+}
+
+func matchInput(inputs []Input, query string) (string, error) {
+	wanted := strings.TrimSpace(query)
+	for _, input := range inputs {
+		if input.ID == wanted {
+			return input.ID, nil
+		}
+	}
+	normalized := normalName(wanted)
+	if normalized == "" {
+		return "", failure("input_not_found")
+	}
+	matches := map[string]bool{}
+	for _, input := range inputs {
+		if strings.EqualFold(input.ID, wanted) || strings.EqualFold(strings.TrimSpace(input.Label), wanted) || normalName(input.ID) == normalized || normalName(input.Label) == normalized {
+			matches[input.ID] = true
+		}
+	}
+	if len(matches) == 1 {
+		for id := range matches {
+			return id, nil
+		}
+	}
+	return "", failure("input_not_found")
+}
+
 func (s *session) state(ctx context.Context) (*State, error) {
 	state, err := s.powerState(ctx)
 	if err != nil {
@@ -578,6 +695,49 @@ func (s *session) execute(ctx context.Context, c config.Television, cmd Command,
 				r.Outcome = "confirmed"
 			}
 		}
+		return nil
+	case "app":
+		apps, err := s.launchPoints(ctx)
+		if err != nil {
+			return err
+		}
+		id, err := matchApp(apps, cmd.App)
+		if err != nil {
+			return err
+		}
+		if _, err = s.rpc(ctx, launchApp, map[string]any{"id": id}, true); err != nil {
+			return err
+		}
+		r.Outcome = "accepted"
+		if p, err := s.rpc(ctx, getApp, nil, false); err == nil {
+			app := stringField(p, "appId", 256)
+			r.State = &State{Power: "on", AppID: app}
+			if app == id {
+				r.Outcome = "confirmed"
+			}
+		}
+		return nil
+	case "inputs":
+		inputs, err := s.externalInputs(ctx)
+		if err != nil {
+			return err
+		}
+		r.Inputs = inputs
+		r.Outcome = "confirmed"
+		return nil
+	case "input":
+		inputs, err := s.externalInputs(ctx)
+		if err != nil {
+			return err
+		}
+		id, err := matchInput(inputs, cmd.Input)
+		if err != nil {
+			return err
+		}
+		if _, err = s.rpc(ctx, switchInput, map[string]any{"inputId": id}, true); err != nil {
+			return err
+		}
+		r.Outcome = "accepted"
 		return nil
 	case "apps":
 		p, err := s.rpc(ctx, getApps, nil, false)

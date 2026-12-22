@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/open-ott-play/ottplay-control-server/internal/config"
@@ -16,6 +17,7 @@ import (
 type Command struct {
 	Action         string `json:"action"`
 	App            string `json:"app,omitempty"`
+	Input          string `json:"input,omitempty"`
 	Volume         *int   `json:"volume,omitempty"`
 	Delta          *int   `json:"delta,omitempty"`
 	Muted          *bool  `json:"muted,omitempty"`
@@ -38,6 +40,11 @@ type App struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
 }
+type Input struct {
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Connected *bool  `json:"connected,omitempty"`
+}
 type Pairing struct {
 	Paired bool `json:"paired"`
 }
@@ -50,6 +57,7 @@ type Result struct {
 	Outcome   string    `json:"outcome"`
 	State     *State    `json:"state,omitempty"`
 	Apps      []App     `json:"apps"`
+	Inputs    []Input   `json:"inputs,omitempty"`
 	Pairing   *Pairing  `json:"pairing,omitempty"`
 	Channels  []Channel `json:"channels"`
 	Channel   *Channel  `json:"channel,omitempty"`
@@ -79,11 +87,40 @@ func (e *Error) Error() string    { return "television: " + e.Code }
 func failure(code string) error   { return &Error{Code: code} }
 func uncertain(code string) error { return &Error{Code: code, Uncertain: true} }
 
+// selector is a bounded printable name or identifier used to match an
+// installed application or an external input reported by the television.
+func selector(value string) bool {
+	if value == "" || value != strings.TrimSpace(value) || len(value) > 64 || strings.Contains(value, "://") {
+		return false
+	}
+	for _, ch := range value {
+		if ch < 32 || ch == 127 {
+			return false
+		}
+	}
+	return true
+}
+
 func (c Command) Validate() error {
 	if err := c.validateChannels(); err != nil {
 		return err
 	}
-	if c.App != "" && ((c.Action != "launch" && c.Action != "go") || !config.ValidTelevisionAppAlias(c.App)) {
+	switch {
+	case c.App != "":
+		if c.Action == "launch" || c.Action == "go" {
+			if !config.ValidTelevisionAppAlias(c.App) {
+				return failure("invalid_command")
+			}
+		} else if c.Action != "app" || !selector(c.App) {
+			return failure("invalid_command")
+		}
+	case c.Action == "app":
+		return failure("invalid_command")
+	}
+	if c.Input != "" && c.Action != "input" {
+		return failure("invalid_command")
+	}
+	if c.Action == "input" && !selector(c.Input) {
 		return failure("invalid_command")
 	}
 	if c.Volume != nil && (*c.Volume < 0 || *c.Volume > 100) {
@@ -112,6 +149,14 @@ func (c Command) Validate() error {
 			return failure("invalid_command")
 		}
 		if c.Volume != nil || c.Delta != nil || c.Muted != nil {
+			return failure("invalid_command")
+		}
+	case "input":
+		if c.Volume != nil || c.Delta != nil || c.Muted != nil || c.Backlight != nil || c.BacklightDelta != nil || c.App != "" {
+			return failure("invalid_command")
+		}
+	case "app", "inputs":
+		if c.Volume != nil || c.Delta != nil || c.Muted != nil || c.Backlight != nil || c.BacklightDelta != nil || c.Input != "" {
 			return failure("invalid_command")
 		}
 	case "status", "on", "off", "launch", "go", "apps", "pair", "channels", "channel_current", "channel_program", "channel_select":
@@ -196,7 +241,7 @@ func (m *Manager) Binding(id string) Binding {
 		b.FallbackConfigured = false
 		return b
 	}
-	b.Capabilities = []string{"status", "volume", "mute", "backlight", "off", "apps", "pair", "channels", "channel_current", "channel_program", "channel_select"}
+	b.Capabilities = []string{"status", "volume", "mute", "backlight", "off", "apps", "app", "inputs", "input", "pair", "channels", "channel_current", "channel_program", "channel_select"}
 	if d.config.MAC != "" || d.config.Fallback != nil {
 		b.Capabilities = append(b.Capabilities, "on")
 	}
@@ -230,7 +275,7 @@ func (m *Manager) Execute(ctx context.Context, id string, cmd Command) (Result, 
 			return r, failure("channel_pairing_required")
 		}
 	}
-	if cmd.App != "" {
+	if cmd.App != "" && (cmd.Action == "launch" || cmd.Action == "go") {
 		app, ok := c.AppAliases[cmd.App]
 		if !ok {
 			return r, failure("app_not_configured")

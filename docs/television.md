@@ -39,6 +39,10 @@ ott -t 60 lg2 tv start          # alias for tv go
 ott -t 90 lg2 tv go plex        # wake and open the configured Plex app alias
 ott lg2 tv launch plex          # open that app on an already-awake TV
 ott l tv apps                  # list applications reported by webOS
+ott l tv app OTTPlay           # open any installed app by title, ID or alias
+ott l tv app cdp-30            # open an app by its exact ID
+ott l tv inputs                # list external inputs (HDMI1, ...)
+ott l tv input hdmi1           # switch to an external input by label or ID
 ott l tv channels              # list system TV channels (ID, number, name)
 ott l tv channel               # read the currently tuned system channel
 ott l tv program               # read its current programme, if supplied by the TV
@@ -77,6 +81,22 @@ members or repeat uncertain requests.
 When a television binding exists, the ordinary `ott l` overview prints the TV
 commands before querying the player. This help remains visible if the OttPlay
 page is disconnected. `ott l tv status` bypasses the page entirely.
+
+## Applications and external inputs
+
+`tv app NAME` opens any installed application reported by `tv apps`. The
+selector matches an exact app ID, an ID or title case-insensitively, or a
+title with spaces and punctuation ignored, for example `ott l tv app plex`,
+`ott l tv app OTTPlay`, `ott l tv app "Prime Video"`. Configured `app_aliases`
+still work for `tv launch` and `tv go`. An ambiguous selector returns
+`app_ambiguous`; an unknown one returns `app_not_configured` without launching
+anything. The launched app ID is read back: a matching foreground app is
+`confirmed`, otherwise the result is `accepted`.
+
+`tv inputs` lists the external inputs reported by the television. `tv input
+NAME` switches to one by ID or label, ignoring case and separators, for example
+`hdmi1`, `HDMI_1` or `HDMI 1`. Switching is `accepted`; it is not observed.
+Home Assistant fallback does not implement app or input selection.
 
 ## OLED backlight
 
