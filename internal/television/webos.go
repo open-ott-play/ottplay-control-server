@@ -134,7 +134,7 @@ func connect(ctx context.Context, c config.Television, pair bool) (*session, err
 	}
 	payload := map[string]any{
 		"forcePairing": false, "pairingType": "PROMPT",
-		"manifest": map[string]any{"manifestVersion": 1, "appVersion": "1.0", "permissions": []string{"CONTROL_AUDIO", "CONTROL_POWER", "LAUNCH", "LAUNCH_WEBAPP", "READ_APP_STATUS", "READ_INSTALLED_APPS", "READ_POWER_STATE", "READ_RUNNING_APPS", "READ_SETTINGS", "WRITE_NOTIFICATION_ALERT", "WRITE_NOTIFICATION_TOAST"}},
+		"manifest": map[string]any{"manifestVersion": 1, "appVersion": "1.0", "permissions": []string{"CONTROL_AUDIO", "CONTROL_POWER", "LAUNCH", "LAUNCH_WEBAPP", "READ_APP_STATUS", "READ_INSTALLED_APPS", "READ_POWER_STATE", "READ_RUNNING_APPS", "READ_SETTINGS", "WRITE_NOTIFICATION_ALERT", "WRITE_NOTIFICATION_TOAST", "READ_INPUT_DEVICE_LIST", "CONTROL_INPUT_MEDIA_PLAYBACK", "CONTROL_INPUT_JOYSTICK", "CONTROL_INPUT_TEXT"}},
 	}
 	if pair || key.TVChannels {
 		manifest := payload["manifest"].(map[string]any)
