@@ -90,8 +90,11 @@ television rejects the direct write because the pairing lacks
 `system.notifications/createAlert` and `system.notifications/closeAlert`,
 which makes the television run the same luna
 `com.webos.settingsservice/setSystemSettings` call with its own permissions.
-No extra permission is added to the pairing. The resulting level is read back:
-a matching level is `confirmed`, and a read-back that differs is `accepted`.
+The registration manifest includes `READ_SETTINGS`, `WRITE_NOTIFICATION_ALERT`
+and `WRITE_NOTIFICATION_TOAST` for these calls. webOS re-evaluates the manifest
+on every registration, so existing pairing keys keep working without a new
+on-screen prompt. The resulting level is read back and polled briefly: a
+matching level is `confirmed`, and a read-back that still differs is `accepted`.
 Home Assistant fallback does not implement backlight.
 
 ## System tuner and LG Channels

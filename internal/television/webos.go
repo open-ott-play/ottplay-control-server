@@ -505,10 +505,22 @@ func (s *session) execute(ctx context.Context, c config.Television, cmd Command,
 			return err
 		}
 		r.Outcome = "accepted"
-		if observed, readErr := s.backlight(ctx); readErr == nil {
-			r.State = &State{Power: "unknown", Backlight: observed}
-			if *observed == level {
-				r.Outcome = "confirmed"
+		// The alert path asks the television to run the write asynchronously.
+		// Poll briefly within the caller's deadline before reporting accepted.
+		for range 8 {
+			if observed, readErr := s.backlight(ctx); readErr == nil {
+				r.State = &State{Power: "unknown", Backlight: observed}
+				if *observed == level {
+					r.Outcome = "confirmed"
+					return nil
+				}
+			}
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
 			}
 		}
 		return nil
