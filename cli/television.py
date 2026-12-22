@@ -6,8 +6,8 @@ import shlex
 import sys
 import urllib.parse
 
-ACTIONS = frozenset(("status", "volume", "mute", "backlight", "on", "off", "launch", "go", "apps", "pair", "channels", "channel_current", "channel_program", "channel_select"))
-READ_ACTIONS = frozenset(("status", "apps", "channels", "channel_current", "channel_program"))
+ACTIONS = frozenset(("status", "volume", "mute", "backlight", "on", "off", "launch", "go", "apps", "app", "inputs", "input", "pair", "channels", "channel_current", "channel_program", "channel_select"))
+READ_ACTIONS = frozenset(("status", "apps", "inputs", "channels", "channel_current", "channel_program"))
 TRANSPORTS = frozenset(("webos", "home_assistant", "wake_on_lan"))
 OUTCOMES = frozenset(("confirmed", "accepted", "uncertain"))
 ERRORS = {
@@ -21,7 +21,9 @@ ERRORS = {
     "invalid_configuration": "The controller's television binding is invalid",
     "not_configured": "No television is bound to this player on the controller",
     "launch_not_configured": "No OttPlay app or URL is configured for this television",
-    "app_not_configured": "This named application is not configured for the television; add it to the controller's app_aliases",
+    "app_not_configured": "This application is not installed on the television or not configured in app_aliases; run tv apps",
+    "app_ambiguous": "More than one installed application matches; use its exact app ID from tv apps",
+    "input_not_found": "That input is not reported by the television; run tv inputs",
     "credential_unavailable": "The television pairing credential is unavailable on the controller",
     "credential_invalid": "The television pairing credential is invalid",
     "not_paired": "The television is not paired; use tv pair while its screen is on",
@@ -60,6 +62,9 @@ def help_text(name="NAME"):
   {prefix} launch [APP]          open OttPlay or an administrator-configured app alias
   {prefix} go / start [APP]      wake, wait for the TV, then open that app
   {prefix} apps                  list applications reported by the television
+  {prefix} app NAME|APP_ID       open any installed application by title or ID
+  {prefix} inputs                list external inputs reported by the television
+  {prefix} input NAME            switch to an external input (for example hdmi1)
   {prefix} channels              list tuner / configured regional LG Channels metadata
   {prefix} channel               read the current system TV channel
   {prefix} program [CHANNEL_ID]  read current programme metadata, if available
@@ -110,6 +115,12 @@ def parse(api, words):
                 return {"action": "volume", "delta" if relative else "volume": value}
     if op == "mute" and len(tail) == 1 and tail[0].casefold() in ("on", "off"):
         return {"action": "mute", "muted": tail[0].casefold() == "on"}
+    if op in ("app", "open", "run") and len(tail) == 1 and selector(tail[0]):
+        return {"action": "app", "app": tail[0]}
+    if op in ("inputs", "input-list") and not tail:
+        return {"action": "inputs"}
+    if op == "input" and len(tail) == 1 and selector(tail[0]):
+        return {"action": "input", "input": tail[0]}
     if op == "backlight":
         if not tail:
             return {"action": "backlight"}
@@ -118,7 +129,7 @@ def parse(api, words):
             relative = tail[0][0] in "+-"
             if (relative and -100 <= value <= 100 and value != 0) or (not relative and 0 <= value <= 100):
                 return {"action": "backlight", "backlight_delta" if relative else "backlight": value}
-    raise api.Error("Use tv status, volume [0..100|+N|-N], mute on|off, backlight [0..100|+N|-N], on, off, launch [APP], go [APP], apps, channels, channel, program [ID], tune ID, tune-number NUMBER or pair")
+    raise api.Error("Use tv status, volume [0..100|+N|-N], mute on|off, backlight [0..100|+N|-N], on, off, launch [APP], go [APP], apps, app NAME, inputs, input NAME, channels, channel, program [ID], tune ID, tune-number NUMBER or pair")
 
 
 def require(api, condition, mutating=False):
@@ -137,6 +148,10 @@ def channel_identifier(value):
 
 def channel_number(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9]{1,8}(?:[.-][0-9]{1,8})?", value) is not None
+
+
+def selector(value):
+    return isinstance(value, str) and 0 < len(value) <= 64 and value == value.strip() and "://" not in value and all(32 <= ord(c) != 127 for c in value)
 
 
 def label(value, limit=160):
@@ -224,6 +239,20 @@ def result_metadata(api, raw, device, action, params=None):
         require(api, action == "pair" and isinstance(raw["pairing"], dict)
                 and type(raw["pairing"].get("paired")) is bool, mutating)
         result["pairing"] = {"paired": raw["pairing"]["paired"]}
+    if raw.get("inputs") is not None:
+        inputs = raw["inputs"]
+        require(api, action == "inputs" and isinstance(inputs, list) and len(inputs) <= 64, mutating)
+        result["inputs"] = []
+        seen = set()
+        for item in inputs:
+            require(api, isinstance(item, dict) and identifier(item.get("id")) and label(item.get("label"))
+                    and item["id"] not in seen, mutating)
+            seen.add(item["id"])
+            projected = {"id": item["id"], "label": item["label"]}
+            if "connected" in item:
+                require(api, type(item["connected"]) is bool, mutating)
+                projected["connected"] = item["connected"]
+            result["inputs"].append(projected)
     if raw.get("apps") is not None:
         apps = raw["apps"]
         require(api, action == "apps" and isinstance(apps, list) and len(apps) <= 512, mutating)
@@ -254,6 +283,8 @@ def result_metadata(api, raw, device, action, params=None):
     require(api, action != "channels" or "channels" in result, mutating)
     require(api, action != "channel_current" or "channel" in result, mutating)
     require(api, action != "apps" or "apps" in result, mutating)
+    require(api, action != "inputs" or "inputs" in result, mutating)
+    require(api, action != "app" or ("state" in result and "app_id" in result["state"]), mutating)
     require(api, action != "status" or bool(result.get("state")), mutating)
     require(api, action != "pair" or "pairing" in result, mutating)
     if result["outcome"] == "confirmed":
@@ -266,7 +297,7 @@ def result_metadata(api, raw, device, action, params=None):
             require(api, "muted" in state and ("muted" not in params or state["muted"] == params["muted"]), True)
         elif action in ("on", "off"):
             require(api, state.get("power") == action, True)
-        elif action in ("launch", "go"):
+        elif action in ("launch", "go", "app"):
             require(api, "app_id" in state, True)
         elif action == "channel_select":
             require(api, "channel" in result, True)
@@ -304,6 +335,7 @@ def overview_help(api, client, device, name):
         print(f"  {prefix} on / off / launch [APP] / go [APP] / apps / pair")
         if "off" in binding["capabilities"]:
             print(f"  ott {shlex.quote(name)} shutdown  — switch off the television")
+        print(f"  {prefix} app NAME / inputs / input NAME")
         print(f"  {prefix} channels / channel / program [ID] / tune ID / tune-number NUMBER")
         if binding.get("channel_pairing_required"):
             print("  System channels need renewed TV pairing permission: tv pair")
@@ -331,6 +363,9 @@ def print_result(result):
         print("  Warning: " + warning)
     for app in result.get("apps", []):
         print(f"  {app['id']}: {app['title']}")
+    for item in result.get("inputs", []):
+        suffix = "" if "connected" not in item else (" (connected)" if item["connected"] else " (no signal)")
+        print(f"  {item['id']}: {item['label']}{suffix}")
     for channel in result.get("channels", []):
         print(f"  {channel.get('number', '')}: {channel.get('name', '')} [id: {channel['id']}]")
     if "channel" in result:
