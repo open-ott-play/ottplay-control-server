@@ -14,21 +14,24 @@ import (
 )
 
 type Command struct {
-	Action        string `json:"action"`
-	App           string `json:"app,omitempty"`
-	Volume        *int   `json:"volume,omitempty"`
-	Delta         *int   `json:"delta,omitempty"`
-	Muted         *bool  `json:"muted,omitempty"`
-	ChannelID     string `json:"channel_id,omitempty"`
-	ChannelNumber string `json:"channel_number,omitempty"`
-	ChannelMode   string `json:"channel_mode,omitempty"`
+	Action         string `json:"action"`
+	App            string `json:"app,omitempty"`
+	Volume         *int   `json:"volume,omitempty"`
+	Delta          *int   `json:"delta,omitempty"`
+	Muted          *bool  `json:"muted,omitempty"`
+	Backlight      *int   `json:"backlight,omitempty"`
+	BacklightDelta *int   `json:"backlight_delta,omitempty"`
+	ChannelID      string `json:"channel_id,omitempty"`
+	ChannelNumber  string `json:"channel_number,omitempty"`
+	ChannelMode    string `json:"channel_mode,omitempty"`
 }
 
 type State struct {
-	Power  string `json:"power"`
-	Volume *int   `json:"volume,omitempty"`
-	Muted  *bool  `json:"muted,omitempty"`
-	AppID  string `json:"app_id,omitempty"`
+	Power     string `json:"power"`
+	Volume    *int   `json:"volume,omitempty"`
+	Muted     *bool  `json:"muted,omitempty"`
+	Backlight *int   `json:"backlight,omitempty"`
+	AppID     string `json:"app_id,omitempty"`
 }
 
 type App struct {
@@ -89,17 +92,30 @@ func (c Command) Validate() error {
 	if c.Delta != nil && (*c.Delta < -100 || *c.Delta > 100 || *c.Delta == 0) {
 		return failure("invalid_command")
 	}
+	if c.Backlight != nil && (*c.Backlight < 0 || *c.Backlight > 100) {
+		return failure("invalid_command")
+	}
+	if c.BacklightDelta != nil && (*c.BacklightDelta < -100 || *c.BacklightDelta > 100 || *c.BacklightDelta == 0) {
+		return failure("invalid_command")
+	}
 	switch c.Action {
 	case "volume":
-		if c.Muted != nil || (c.Volume != nil && c.Delta != nil) {
+		if c.Muted != nil || c.Backlight != nil || c.BacklightDelta != nil || (c.Volume != nil && c.Delta != nil) {
 			return failure("invalid_command")
 		}
 	case "mute":
-		if c.Muted == nil || c.Volume != nil || c.Delta != nil {
+		if c.Muted == nil || c.Volume != nil || c.Delta != nil || c.Backlight != nil || c.BacklightDelta != nil {
+			return failure("invalid_command")
+		}
+	case "backlight":
+		if c.Backlight != nil && c.BacklightDelta != nil {
+			return failure("invalid_command")
+		}
+		if c.Volume != nil || c.Delta != nil || c.Muted != nil {
 			return failure("invalid_command")
 		}
 	case "status", "on", "off", "launch", "go", "apps", "pair", "channels", "channel_current", "channel_program", "channel_select":
-		if c.Volume != nil || c.Delta != nil || c.Muted != nil {
+		if c.Volume != nil || c.Delta != nil || c.Muted != nil || c.Backlight != nil || c.BacklightDelta != nil {
 			return failure("invalid_command")
 		}
 	default:
@@ -180,7 +196,7 @@ func (m *Manager) Binding(id string) Binding {
 		b.FallbackConfigured = false
 		return b
 	}
-	b.Capabilities = []string{"status", "volume", "mute", "off", "apps", "pair", "channels", "channel_current", "channel_program", "channel_select"}
+	b.Capabilities = []string{"status", "volume", "mute", "backlight", "off", "apps", "pair", "channels", "channel_current", "channel_program", "channel_select"}
 	if d.config.MAC != "" || d.config.Fallback != nil {
 		b.Capabilities = append(b.Capabilities, "on")
 	}

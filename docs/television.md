@@ -26,6 +26,10 @@ ott l tv volume +5             # increase system volume by 5 percentage points
 ott l tv volume -5             # decrease it by 5 percentage points
 ott l tv mute on
 ott l tv mute off
+ott l tv backlight               # read OLED light level (0..100)
+ott l tv backlight 40            # set OLED backlight to 40%
+ott l tv backlight +5            # increase OLED backlight by 5 points
+ott l tv backlight -5            # decrease OLED backlight by 5 points
 ott l tv on                    # wake the TV without launching an app
 ott l tv wake                  # alias for tv on
 ott l tv off                   # switch off the physical television
@@ -73,6 +77,22 @@ members or repeat uncertain requests.
 When a television binding exists, the ordinary `ott l` overview prints the TV
 commands before querying the player. This help remains visible if the OttPlay
 page is disconnected. `ott l tv status` bypasses the page entirely.
+
+## OLED backlight
+
+`tv backlight` reads and changes the `picture` category `backlight` value
+(OLED light) through the webOS settings service. Values are integers from 0
+through 100; relative changes are nonzero integers from -100 through +100 and
+are clamped to 0..100. The controller first tries a direct
+`settings/getSystemSettings` / `settings/setSystemSettings` call. When the
+television rejects the direct write because the pairing lacks
+`WRITE_SETTINGS`, the controller retries once through
+`system.notifications/createAlert` and `system.notifications/closeAlert`,
+which makes the television run the same luna
+`com.webos.settingsservice/setSystemSettings` call with its own permissions.
+No extra permission is added to the pairing. The resulting level is read back:
+a matching level is `confirmed`, and a read-back that differs is `accepted`.
+Home Assistant fallback does not implement backlight.
 
 ## System tuner and LG Channels
 

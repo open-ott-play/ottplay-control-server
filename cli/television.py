@@ -6,7 +6,7 @@ import shlex
 import sys
 import urllib.parse
 
-ACTIONS = frozenset(("status", "volume", "mute", "on", "off", "launch", "go", "apps", "pair", "channels", "channel_current", "channel_program", "channel_select"))
+ACTIONS = frozenset(("status", "volume", "mute", "backlight", "on", "off", "launch", "go", "apps", "pair", "channels", "channel_current", "channel_program", "channel_select"))
 READ_ACTIONS = frozenset(("status", "apps", "channels", "channel_current", "channel_program"))
 TRANSPORTS = frozenset(("webos", "home_assistant", "wake_on_lan"))
 OUTCOMES = frozenset(("confirmed", "accepted", "uncertain"))
@@ -54,6 +54,7 @@ def help_text(name="NAME"):
   {prefix} [status]              read television power, volume and active app
   {prefix} volume [N|+N|-N]      read/set system volume (0..100), or change it
   {prefix} mute on|off           set system mute explicitly
+  {prefix} backlight [N|+N|-N]   read/set OLED light (0..100), or change it
   {prefix} on / wake             wake the television
   {prefix} off                   switch off the television
   {prefix} launch [APP]          open OttPlay or an administrator-configured app alias
@@ -109,7 +110,15 @@ def parse(api, words):
                 return {"action": "volume", "delta" if relative else "volume": value}
     if op == "mute" and len(tail) == 1 and tail[0].casefold() in ("on", "off"):
         return {"action": "mute", "muted": tail[0].casefold() == "on"}
-    raise api.Error("Use tv status, volume [0..100|+N|-N], mute on|off, on, off, launch [APP], go [APP], apps, channels, channel, program [ID], tune ID, tune-number NUMBER or pair")
+    if op == "backlight":
+        if not tail:
+            return {"action": "backlight"}
+        if len(tail) == 1 and re.fullmatch(r"[+-]?(?:0|[1-9][0-9]{0,2})", tail[0]):
+            value = int(tail[0])
+            relative = tail[0][0] in "+-"
+            if (relative and -100 <= value <= 100 and value != 0) or (not relative and 0 <= value <= 100):
+                return {"action": "backlight", "backlight_delta" if relative else "backlight": value}
+    raise api.Error("Use tv status, volume [0..100|+N|-N], mute on|off, backlight [0..100|+N|-N], on, off, launch [APP], go [APP], apps, channels, channel, program [ID], tune ID, tune-number NUMBER or pair")
 
 
 def require(api, condition, mutating=False):
@@ -203,6 +212,10 @@ def result_metadata(api, raw, device, action, params=None):
         if "muted" in state:
             require(api, type(state["muted"]) is bool, mutating)
             projected["muted"] = state["muted"]
+        if "backlight" in state:
+            value = state["backlight"]
+            require(api, type(value) is int and 0 <= value <= 100, mutating)
+            projected["backlight"] = value
         if "app_id" in state:
             require(api, identifier(state["app_id"]), mutating)
             projected["app_id"] = state["app_id"]
@@ -247,6 +260,8 @@ def result_metadata(api, raw, device, action, params=None):
         state, params = result.get("state", {}), params or {}
         if action == "volume":
             require(api, "volume" in state and ("volume" not in params or state["volume"] == params["volume"]), True)
+        elif action == "backlight":
+            require(api, "backlight" in state and ("backlight" not in params or state["backlight"] == params["backlight"]), True)
         elif action == "mute":
             require(api, "muted" in state and ("muted" not in params or state["muted"] == params["muted"]), True)
         elif action in ("on", "off"):
@@ -285,7 +300,7 @@ def overview_help(api, client, device, name):
     if binding and binding["configured"]:
         prefix = "ott " + shlex.quote(name) + " tv"
         print("Television controls (available independently of the player):")
-        print(f"  {prefix} status / volume [N|+N|-N] / mute on|off")
+        print(f"  {prefix} status / volume [N|+N|-N] / mute on|off / backlight [N|+N|-N]")
         print(f"  {prefix} on / off / launch [APP] / go [APP] / apps / pair")
         if "off" in binding["capabilities"]:
             print(f"  ott {shlex.quote(name)} shutdown  — switch off the television")
@@ -300,11 +315,13 @@ def print_result(result):
     transport = {"webos": "direct webOS", "home_assistant": "Home Assistant fallback", "wake_on_lan": "Wake-on-LAN"}[result["transport"]]
     print(f"Television {result['action']}: {result['outcome']} ({transport})")
     state = result.get("state", {})
-    for key, title in (("power", "Power"), ("volume", "System volume"), ("muted", "Muted"), ("app_id", "Active app")):
+    for key, title in (("power", "Power"), ("volume", "System volume"), ("muted", "Muted"), ("backlight", "Backlight"), ("app_id", "Active app")):
         if key in state:
             value = state[key]
             if key == "volume":
                 value = f"{value:g}%"
+            elif key == "backlight":
+                value = f"{value}%"
             elif key == "muted":
                 value = "yes" if value else "no"
             print(f"  {title}: {value}")
@@ -342,6 +359,7 @@ def run(api, client, device, name, words, timeout, json_output=False):
     if type(timeout) not in (int, float) or not 0 < timeout <= 120 or not math.isfinite(timeout):
         raise api.Error("The remaining television timeout must be positive and at most 120 seconds")
     action = params["action"]
+    read_only = action in READ_ACTIONS or (action == "backlight" and "backlight" not in params and "backlight_delta" not in params)
     if action == "pair":
         print("Pairing television: accept the connection request on its screen.", file=sys.stderr, flush=True)
     # Leave room for the controller's deadline/receipt to reach this caller.
@@ -352,12 +370,12 @@ def run(api, client, device, name, words, timeout, json_output=False):
     except api.HTTPError as exc:
         if exc.code in (404, 405):
             raise api.Error("This controller does not support television controls; update the controller") from None
-        suffix = ". The request may have executed; inspect the television before another change" if action not in READ_ACTIONS else ""
+        suffix = ". The request may have executed; inspect the television before another change" if not read_only else ""
         raise api.Error("Television control request failed (HTTP " + str(exc.code) + ")" + suffix + ". The request was not repeated") from None
     except api.Error:
-        suffix = ". The request may have executed; inspect the television before another change" if action not in READ_ACTIONS else ""
+        suffix = ". The request may have executed; inspect the television before another change" if not read_only else ""
         raise api.Error("Could not complete the television request" + suffix + ". The request was not repeated") from None
-    require(api, status == 200, action not in READ_ACTIONS)
+    require(api, status == 200, not read_only)
     result = result_metadata(api, raw, device, action, params)
     if json_output:
         print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))
