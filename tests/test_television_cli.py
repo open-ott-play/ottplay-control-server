@@ -37,6 +37,10 @@ class TelevisionCliTest(unittest.TestCase):
             result["pairing"] = {"paired": True}
         elif action == "apps":
             result["apps"] = [{"id": "com.webos.app.browser", "title": "Web Browser"}]
+        elif action == "inputs":
+            result["inputs"] = [{"id": "HDMI_1", "label": "HDMI1", "connected": True}, {"id": "HDMI_2", "label": "HDMI2"}]
+        elif action == "backlight":
+            result["state"] = {"power": "on", "backlight": payload.get("backlight", 30)}
         else:
             result["state"] = {"power": "off" if action == "off" else "on",
                                "volume": payload.get("volume", 25), "muted": payload.get("muted", False),
@@ -59,6 +63,16 @@ class TelevisionCliTest(unittest.TestCase):
                  (["volume", "+5"], {"action": "volume", "delta": 5}),
                  (["v", "-5"], {"action": "volume", "delta": -5}),
                  (["mute", "ON"], {"action": "mute", "muted": True}),
+                 (["app", "OTTPlay"], {"action": "app", "app": "OTTPlay"}),
+                 (["app", "cdp-30"], {"action": "app", "app": "cdp-30"}),
+                 (["open", "Prime Video"], {"action": "app", "app": "Prime Video"}),
+                 (["inputs"], {"action": "inputs"}),
+                 (["input", "hdmi1"], {"action": "input", "input": "hdmi1"}),
+                 (["backlight"], {"action": "backlight"}),
+                 (["BACKLIGHT", "0"], {"action": "backlight", "backlight": 0}),
+                 (["backlight", "100"], {"action": "backlight", "backlight": 100}),
+                 (["backlight", "+5"], {"action": "backlight", "backlight_delta": 5}),
+                 (["backlight", "-5"], {"action": "backlight", "backlight_delta": -5}),
                  (["mute", "off"], {"action": "mute", "muted": False}),
                  (["wake"], {"action": "on"}), (["ON"], {"action": "on"}),
                  (["off"], {"action": "off"}), (["launch"], {"action": "launch"}),
@@ -191,7 +205,11 @@ class TelevisionCliTest(unittest.TestCase):
                    ["off", "now"], ["launch", "https://private.example"], ["pair", "secret"], ["power"],
                    ["go", "plex", "extra"], ["go", "../plex"], ["go", "com.plex.app"],
                    ["go", "a" * 33], ["on", "plex"],
-                   ["shell", "anything"], ["status", "extra"]]
+                   ["shell", "anything"], ["status", "extra"],
+                   ["app"], ["app", ""], ["app", "https://x.example"], ["app", "a" * 65], ["app", " x"],
+                   ["inputs", "extra"], ["input"], ["input", "a", "b"], ["input", "http://x"], ["input", "a" * 65],
+                   ["backlight", "-0"], ["backlight", "+0"], ["backlight", "101"], ["backlight", "+101"],
+                   ["backlight", "1.5"], ["backlight", "01"], ["backlight", "5", "extra"]]
         for words in invalid:
             with self.subTest(words=words):
                 code, out, _, client = self.run_cli(["l", "tv", *words])
@@ -390,13 +408,16 @@ class TelevisionCliTest(unittest.TestCase):
 
     def test_confirmation_must_have_operation_specific_evidence(self):
         for action, state in (("on", {"power": "off"}), ("off", {"power": "on"}),
-                              ("launch", {}), ("go", {}), ("mute", {"muted": True})):
+                              ("launch", {}), ("go", {}), ("mute", {"muted": True}),
+                              ("app", {}), ("app", {"app_id": ""}),
+                              ("backlight", {}), ("backlight", {"backlight": 101}),
+                              ("backlight", {"backlight": 41})):
             client = self.client()
             raw = {"version": 1, "device_id": "living", "action": action,
                    "transport": "webos", "outcome": "confirmed", "state": state}
             client.api.side_effect = None
             client.api.return_value = 200, copy.deepcopy(raw)
-            words = [action, "off"] if action == "mute" else [action]
+            words = [action, "off"] if action == "mute" else ([action, "40"] if action == "backlight" else ([action, "Plex"] if action == "app" else [action]))
             code, out, err, _ = self.run_cli(["l", "tv", *words], client)
             self.assertEqual((code, out), (1, ""))
             self.assertIn("may have executed", err)

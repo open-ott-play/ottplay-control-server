@@ -28,7 +28,7 @@ type fallbackClient struct {
 func executeFallback(ctx context.Context, c config.Television, cmd Command, r Result) (Result, error) {
 	r.Transport = "home_assistant"
 	r.Outcome = "accepted"
-	if cmd.Action == "apps" || cmd.Action == "pair" {
+	if cmd.Action == "apps" || cmd.Action == "pair" || cmd.Action == "backlight" || cmd.Action == "app" || cmd.Action == "inputs" || cmd.Action == "input" {
 		return r, failure("unsupported")
 	}
 	token, err := readToken(c.Fallback.TokenFile)

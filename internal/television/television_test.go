@@ -31,16 +31,19 @@ type tvRequest struct {
 	Payload map[string]any `json:"payload"`
 }
 type tvFixture struct {
-	server       *httptest.Server
-	config       config.Television
-	mu           sync.Mutex
-	requests     []tvRequest
-	volume       int
-	muted        bool
-	power        string
-	app          string
-	hook         func(*websocket.Conn, tvRequest) bool
-	registerHook func(*websocket.Conn, tvRequest) bool
+	server        *httptest.Server
+	config        config.Television
+	mu            sync.Mutex
+	requests      []tvRequest
+	volume        int
+	muted         bool
+	backlight     int
+	alertSetting  string
+	switchedInput string
+	power         string
+	app           string
+	hook          func(*websocket.Conn, tvRequest) bool
+	registerHook  func(*websocket.Conn, tvRequest) bool
 }
 
 func sendJSON(conn *websocket.Conn, value any) error {
@@ -64,7 +67,7 @@ func respond(conn *websocket.Conn, request tvRequest, payload any) {
 
 func newTV(t *testing.T, secure bool) *tvFixture {
 	t.Helper()
-	f := &tvFixture{volume: 11, power: "Active", app: "de.benzac.msx"}
+	f := &tvFixture{volume: 11, backlight: 70, power: "Active", app: "de.benzac.msx"}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -132,6 +135,36 @@ func newTV(t *testing.T, secure bool) *tvFixture {
 				f.app = "com.webos.app.browser"
 			case getApps:
 				p["launchPoints"] = []any{}
+			case getInputs:
+				p["devices"] = []any{map[string]any{"id": "HDMI_1", "label": "HDMI1", "connected": true}, map[string]any{"id": "HDMI_2", "label": "HDMI2", "connected": false}}
+			case switchInput:
+				id, _ := req.Payload["inputId"].(string)
+				if id != "HDMI_1" && id != "HDMI_2" {
+					t.Errorf("unexpected input %q", id)
+				}
+				f.switchedInput = id
+			case getPicture:
+				p["settings"] = map[string]any{"backlight": strconv.Itoa(f.backlight)}
+			case setPicture:
+				settings, _ := req.Payload["settings"].(map[string]any)
+				value, _ := settings["backlight"].(string)
+				n, err := strconv.Atoi(value)
+				if err != nil {
+					t.Errorf("invalid backlight write %v", req.Payload)
+				}
+				f.backlight = n
+			case createAlert:
+				close, _ := req.Payload["onclose"].(map[string]any)
+				params, _ := close["params"].(map[string]any)
+				settings, _ := params["settings"].(map[string]any)
+				f.alertSetting, _ = settings["backlight"].(string)
+				p["alertId"] = "fixture-alert"
+			case closeAlert:
+				if req.Payload["alertId"] != "fixture-alert" || f.alertSetting == "" {
+					t.Errorf("invalid closeAlert %v", req.Payload)
+				}
+				f.backlight, _ = strconv.Atoi(f.alertSetting)
+				f.alertSetting = ""
 			default:
 				t.Errorf("unexpected endpoint %q", endpoint)
 			}
@@ -236,6 +269,123 @@ func TestNativeStatusVolumeMuteAndLaunch(t *testing.T) {
 	r, err = m.Execute(ctx, "living", Command{Action: "go"})
 	if err != nil || r.Outcome != "confirmed" || r.State.AppID != f.config.AppID || f.count(launchApp) != 1 {
 		t.Fatalf("go=%+v error=%v", r, err)
+	}
+}
+
+func TestInstalledAppAndInputSelection(t *testing.T) {
+	f := newTV(t, false)
+	m := f.manager(t)
+	ctx := context.Background()
+	caps := strings.Join(m.Binding("living").Capabilities, ",")
+	for _, want := range []string{"app", "inputs", "input"} {
+		if !strings.Contains(caps, want) {
+			t.Fatalf("capability %q missing from %s", want, caps)
+		}
+	}
+	// Provide installed applications only for this test.
+	f.hook = func(conn *websocket.Conn, req tvRequest) bool {
+		if req.URI == "ssap://"+getApps {
+			_ = sendJSON(conn, map[string]any{"id": req.ID, "type": "response", "payload": map[string]any{"returnValue": true, "launchPoints": []any{
+				map[string]any{"id": "com.openottplay.player.native", "title": "OTTPlay"},
+				map[string]any{"id": "cdp-30", "title": "Plex"},
+				map[string]any{"id": "com.webos.app.browser", "title": "Web Browser"},
+				map[string]any{"id": "dup.one", "title": "Same Title"},
+				map[string]any{"id": "dup.two", "title": "Same Title"},
+			}}})
+			return true
+		}
+		return false
+	}
+	r, err := m.Execute(ctx, "living", Command{Action: "app", App: "ottplay"})
+	if err != nil || r.Outcome != "confirmed" || r.State.AppID != "com.openottplay.player.native" {
+		t.Fatalf("app by title=%+v error=%v", r, err)
+	}
+	r, err = m.Execute(ctx, "living", Command{Action: "app", App: "cdp-30"})
+	if err != nil || r.Outcome != "confirmed" || r.State.AppID != "cdp-30" {
+		t.Fatalf("app by id=%+v error=%v", r, err)
+	}
+	r, err = m.Execute(ctx, "living", Command{Action: "app", App: "web browser"})
+	if err != nil || r.Outcome != "confirmed" || r.State.AppID != "com.webos.app.browser" {
+		t.Fatalf("app normalized title=%+v error=%v", r, err)
+	}
+	_, err = m.Execute(ctx, "living", Command{Action: "app", App: "Missing"})
+	assertCode(t, err, "app_not_configured", false)
+	_, err = m.Execute(ctx, "living", Command{Action: "app", App: "Same Title"})
+	assertCode(t, err, "app_ambiguous", false)
+
+	r, err = m.Execute(ctx, "living", Command{Action: "inputs"})
+	if err != nil || r.Outcome != "confirmed" || len(r.Inputs) != 2 || r.Inputs[0].ID != "HDMI_1" || r.Inputs[0].Label != "HDMI1" || r.Inputs[1].Connected == nil || *r.Inputs[1].Connected {
+		t.Fatalf("inputs=%+v error=%v", r, err)
+	}
+	for _, name := range []string{"hdmi1", "HDMI 1", "HDMI_1"} {
+		r, err = m.Execute(ctx, "living", Command{Action: "input", Input: name})
+		if err != nil || r.Outcome != "accepted" || f.switchedInput != "HDMI_1" {
+			t.Fatalf("input %q=%+v error=%v switched=%q", name, r, err, f.switchedInput)
+		}
+	}
+	_, err = m.Execute(ctx, "living", Command{Action: "input", Input: "hdmi9"})
+	assertCode(t, err, "input_not_found", false)
+	for _, cmd := range []Command{
+		{Action: "app"},
+		{Action: "app", App: "https://example.org"},
+		{Action: "app", App: "OTTPlay", Input: "HDMI_1"},
+		{Action: "input"},
+		{Action: "input", Input: "hdmi1", Volume: intPointer(5)},
+		{Action: "inputs", Input: "hdmi1"},
+		{Action: "app", App: "Plex", Backlight: intPointer(10)},
+	} {
+		_, err = m.Execute(ctx, "living", cmd)
+		assertCode(t, err, "invalid_command", false)
+	}
+}
+
+func TestBacklightReadWriteDeltaAndAlertFallback(t *testing.T) {
+	f := newTV(t, false)
+	m := f.manager(t)
+	ctx := context.Background()
+	if !strings.Contains(strings.Join(m.Binding("living").Capabilities, ","), "backlight") {
+		t.Fatal("backlight capability missing")
+	}
+	r, err := m.Execute(ctx, "living", Command{Action: "backlight"})
+	if err != nil || r.Outcome != "confirmed" || r.State == nil || r.State.Backlight == nil || *r.State.Backlight != 70 {
+		t.Fatalf("read=%+v error=%v", r, err)
+	}
+	for _, test := range []struct {
+		cmd Command
+		got int
+	}{
+		{Command{Action: "backlight", Backlight: intPointer(40)}, 40},
+		{Command{Action: "backlight", BacklightDelta: intPointer(100)}, 100},
+		{Command{Action: "backlight", BacklightDelta: intPointer(-100)}, 0},
+		{Command{Action: "backlight", BacklightDelta: intPointer(5)}, 5},
+	} {
+		r, err = m.Execute(ctx, "living", test.cmd)
+		if err != nil || r.Outcome != "confirmed" || *r.State.Backlight != test.got {
+			t.Fatalf("backlight=%+v error=%v", r, err)
+		}
+	}
+	// A direct write rejected with 401 must use the alert path instead.
+	f.hook = func(conn *websocket.Conn, req tvRequest) bool {
+		if req.URI == "ssap://"+setPicture {
+			_ = sendJSON(conn, map[string]any{"id": req.ID, "type": "error", "error": "401 insufficient permissions"})
+			return true
+		}
+		return false
+	}
+	r, err = m.Execute(ctx, "living", Command{Action: "backlight", Backlight: intPointer(55)})
+	if err != nil || r.Outcome != "confirmed" || *r.State.Backlight != 55 || f.count(createAlert) != 1 || f.count(closeAlert) != 1 {
+		t.Fatalf("alert fallback=%+v error=%v", r, err)
+	}
+	for _, cmd := range []Command{
+		{Action: "backlight", Backlight: intPointer(101)},
+		{Action: "backlight", BacklightDelta: intPointer(0)},
+		{Action: "backlight", BacklightDelta: intPointer(-101)},
+		{Action: "backlight", Backlight: intPointer(10), BacklightDelta: intPointer(1)},
+		{Action: "backlight", Backlight: intPointer(10), Volume: intPointer(5)},
+		{Action: "volume", Backlight: intPointer(10)},
+	} {
+		_, err = m.Execute(ctx, "living", cmd)
+		assertCode(t, err, "invalid_command", false)
 	}
 }
 

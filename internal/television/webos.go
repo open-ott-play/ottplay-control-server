@@ -14,22 +14,31 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/open-ott-play/ottplay-control-server/internal/config"
 )
 
 const (
-	getPower  = "com.webos.service.tvpower/power/getPowerState"
-	getApp    = "com.webos.applicationManager/getForegroundAppInfo"
-	getApps   = "com.webos.applicationManager/listLaunchPoints"
-	getVolume = "audio/getVolume"
-	getMute   = "audio/getStatus"
-	setVolume = "audio/setVolume"
-	setMute   = "audio/setMute"
-	turnOff   = "system/turnOff"
-	launchApp = "system.launcher/launch"
-	openURL   = "system.launcher/open"
+	getPower    = "com.webos.service.tvpower/power/getPowerState"
+	getApp      = "com.webos.applicationManager/getForegroundAppInfo"
+	getApps     = "com.webos.applicationManager/listLaunchPoints"
+	getInputs   = "tv/getExternalInputList"
+	switchInput = "tv/switchInput"
+	getVolume   = "audio/getVolume"
+	getMute     = "audio/getStatus"
+	setVolume   = "audio/setVolume"
+	setMute     = "audio/setMute"
+	turnOff     = "system/turnOff"
+	launchApp   = "system.launcher/launch"
+	openURL     = "system.launcher/open"
+
+	getPicture     = "settings/getSystemSettings"
+	setPicture     = "settings/setSystemSettings"
+	createAlert    = "system.notifications/createAlert"
+	closeAlert     = "system.notifications/closeAlert"
+	lunaSetPicture = "luna://com.webos.settingsservice/setSystemSettings"
 )
 
 type session struct {
@@ -125,7 +134,7 @@ func connect(ctx context.Context, c config.Television, pair bool) (*session, err
 	}
 	payload := map[string]any{
 		"forcePairing": false, "pairingType": "PROMPT",
-		"manifest": map[string]any{"manifestVersion": 1, "appVersion": "1.0", "permissions": []string{"CONTROL_AUDIO", "CONTROL_POWER", "LAUNCH", "LAUNCH_WEBAPP", "READ_APP_STATUS", "READ_INSTALLED_APPS", "READ_POWER_STATE", "READ_RUNNING_APPS"}},
+		"manifest": map[string]any{"manifestVersion": 1, "appVersion": "1.0", "permissions": []string{"CONTROL_AUDIO", "CONTROL_POWER", "LAUNCH", "LAUNCH_WEBAPP", "READ_APP_STATUS", "READ_INSTALLED_APPS", "READ_POWER_STATE", "READ_RUNNING_APPS", "READ_SETTINGS", "WRITE_NOTIFICATION_ALERT", "WRITE_NOTIFICATION_TOAST", "READ_INPUT_DEVICE_LIST", "CONTROL_INPUT_MEDIA_PLAYBACK", "CONTROL_INPUT_JOYSTICK", "CONTROL_INPUT_TEXT"}},
 	}
 	if pair || key.TVChannels {
 		manifest := payload["manifest"].(map[string]any)
@@ -334,6 +343,202 @@ func (s *session) powerState(ctx context.Context) (*State, error) {
 	return state, nil
 }
 
+func pictureLevel(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		n, err := strconv.Atoi(strings.TrimSpace(text))
+		return n, err == nil && n >= 0 && n <= 100
+	}
+	var number int
+	if json.Unmarshal(raw, &number) == nil {
+		return number, number >= 0 && number <= 100
+	}
+	return 0, false
+}
+
+func (s *session) backlight(ctx context.Context) (*int, error) {
+	p, err := s.rpc(ctx, getPicture, map[string]any{"category": "picture", "keys": []string{"backlight"}}, false)
+	if err != nil {
+		return nil, err
+	}
+	if settings, ok := p["settings"]; ok {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(settings, &fields) != nil {
+			return nil, failure("protocol_error")
+		}
+		if n, ok := pictureLevel(fields["backlight"]); ok {
+			return &n, nil
+		}
+	}
+	if n, ok := pictureLevel(p["backlight"]); ok {
+		return &n, nil
+	}
+	return nil, failure("unsupported")
+}
+
+// setBacklight writes the OLED light level. A direct picture write normally
+// lacks WRITE_SETTINGS on an unsigned pairing, so a rejected direct call falls
+// back to the webOS notification alert that executes the same luna call with
+// the television's own permissions.
+func (s *session) setBacklight(ctx context.Context, value int) error {
+	settings := map[string]any{"backlight": strconv.Itoa(value)}
+	_, err := s.rpc(ctx, setPicture, map[string]any{"category": "picture", "settings": settings}, false)
+	if err == nil {
+		s.mutationAttempted = true
+		return nil
+	}
+	var e *Error
+	if !errors.As(err, &e) || (e.Code != "command_rejected" && e.Code != "unsupported") {
+		s.mutationAttempted = true
+		return err
+	}
+	params := map[string]any{"category": "picture", "settings": settings}
+	alert := map[string]any{
+		"message": " ",
+		"buttons": []map[string]any{{"label": "", "onClick": lunaSetPicture, "params": params}},
+		"onclose": map[string]any{"uri": lunaSetPicture, "params": params},
+		"onfail":  map[string]any{"uri": lunaSetPicture, "params": params},
+	}
+	p, err := s.rpc(ctx, createAlert, alert, false)
+	if err != nil {
+		return err
+	}
+	alertID := stringField(p, "alertId", 128)
+	if alertID == "" {
+		var number json.Number
+		if json.Unmarshal(p["alertId"], &number) != nil || number == "" || len(number.String()) > 128 {
+			return failure("protocol_error")
+		}
+		alertID = number.String()
+	}
+	if _, err = s.rpc(ctx, closeAlert, map[string]any{"alertId": alertID}, true); err != nil {
+		// Some firmware closes the alert without a reply. The caller verifies
+		// the observed level, so a silent close is not treated as a failure.
+		if errors.As(err, &e) && e.Code == "deadline" {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func normalName(value string) string {
+	var b strings.Builder
+	for _, ch := range strings.ToLower(strings.TrimSpace(value)) {
+		if unicode.IsLetter(ch) || unicode.IsDigit(ch) {
+			b.WriteRune(ch)
+		}
+	}
+	return b.String()
+}
+
+func (s *session) launchPoints(ctx context.Context) ([]App, error) {
+	p, err := s.rpc(ctx, getApps, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	var list []map[string]json.RawMessage
+	if json.Unmarshal(p["launchPoints"], &list) != nil || list == nil || len(list) > 512 {
+		return nil, failure("protocol_error")
+	}
+	apps := make([]App, 0, len(list))
+	for _, item := range list {
+		id := stringField(item, "id", 256)
+		title := stringField(item, "title", 160)
+		if id != "" {
+			apps = append(apps, App{ID: id, Title: title})
+		}
+	}
+	return apps, nil
+}
+
+func matchApp(apps []App, query string) (string, error) {
+	wanted := strings.TrimSpace(query)
+	for _, app := range apps {
+		if app.ID == wanted {
+			return app.ID, nil
+		}
+	}
+	normalized := normalName(wanted)
+	if normalized == "" {
+		return "", failure("app_not_configured")
+	}
+	matches := map[string]bool{}
+	for _, app := range apps {
+		if strings.EqualFold(app.ID, wanted) || strings.EqualFold(strings.TrimSpace(app.Title), wanted) || normalName(app.Title) == normalized || normalName(app.ID) == normalized {
+			matches[app.ID] = true
+		}
+	}
+	if len(matches) == 1 {
+		for id := range matches {
+			return id, nil
+		}
+	}
+	if len(matches) > 1 {
+		return "", failure("app_ambiguous")
+	}
+	return "", failure("app_not_configured")
+}
+
+func (s *session) externalInputs(ctx context.Context) ([]Input, error) {
+	p, err := s.rpc(ctx, getInputs, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	var list []map[string]json.RawMessage
+	if json.Unmarshal(p["devices"], &list) != nil || list == nil || len(list) > 64 {
+		return nil, failure("protocol_error")
+	}
+	inputs := make([]Input, 0, len(list))
+	seen := map[string]bool{}
+	for _, item := range list {
+		id := stringField(item, "id", 256)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		label := stringField(item, "label", 160)
+		if label == "" {
+			label = id
+		}
+		input := Input{ID: id, Label: label}
+		var connected *bool
+		if json.Unmarshal(item["connected"], &connected) == nil && connected != nil {
+			input.Connected = connected
+		}
+		inputs = append(inputs, input)
+	}
+	return inputs, nil
+}
+
+func matchInput(inputs []Input, query string) (string, error) {
+	wanted := strings.TrimSpace(query)
+	for _, input := range inputs {
+		if input.ID == wanted {
+			return input.ID, nil
+		}
+	}
+	normalized := normalName(wanted)
+	if normalized == "" {
+		return "", failure("input_not_found")
+	}
+	matches := map[string]bool{}
+	for _, input := range inputs {
+		if strings.EqualFold(input.ID, wanted) || strings.EqualFold(strings.TrimSpace(input.Label), wanted) || normalName(input.ID) == normalized || normalName(input.Label) == normalized {
+			matches[input.ID] = true
+		}
+	}
+	if len(matches) == 1 {
+		for id := range matches {
+			return id, nil
+		}
+	}
+	return "", failure("input_not_found")
+}
+
 func (s *session) state(ctx context.Context) (*State, error) {
 	state, err := s.powerState(ctx)
 	if err != nil {
@@ -394,6 +599,48 @@ func (s *session) execute(ctx context.Context, c config.Television, cmd Command,
 			}
 		}
 		return nil
+	case "backlight":
+		current, err := s.backlight(ctx)
+		if cmd.Backlight == nil && cmd.BacklightDelta == nil {
+			if err != nil {
+				return err
+			}
+			r.State = &State{Power: "unknown", Backlight: current}
+			r.Outcome = "confirmed"
+			return nil
+		}
+		var level int
+		if cmd.Backlight != nil {
+			level = *cmd.Backlight
+		} else {
+			if err != nil {
+				return err
+			}
+			level = max(0, min(100, *current+*cmd.BacklightDelta))
+		}
+		if err = s.setBacklight(ctx, level); err != nil {
+			return err
+		}
+		r.Outcome = "accepted"
+		// The alert path asks the television to run the write asynchronously.
+		// Poll briefly within the caller's deadline before reporting accepted.
+		for range 8 {
+			if observed, readErr := s.backlight(ctx); readErr == nil {
+				r.State = &State{Power: "unknown", Backlight: observed}
+				if *observed == level {
+					r.Outcome = "confirmed"
+					return nil
+				}
+			}
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+		}
+		return nil
 	case "mute":
 		if _, err := s.rpc(ctx, setMute, map[string]any{"mute": *cmd.Muted}, true); err != nil {
 			return err
@@ -448,6 +695,62 @@ func (s *session) execute(ctx context.Context, c config.Television, cmd Command,
 				r.Outcome = "confirmed"
 			}
 		}
+		return nil
+	case "app":
+		apps, err := s.launchPoints(ctx)
+		if err != nil {
+			return err
+		}
+		id, err := matchApp(apps, cmd.App)
+		if err != nil {
+			return err
+		}
+		if _, err = s.rpc(ctx, launchApp, map[string]any{"id": id}, true); err != nil {
+			return err
+		}
+		r.Outcome = "accepted"
+		// App launch is asynchronous. Read the foreground app back a few times
+		// within the caller's deadline before reporting accepted.
+		for range 12 {
+			if p, readErr := s.rpc(ctx, getApp, nil, false); readErr == nil {
+				if app := stringField(p, "appId", 256); app != "" {
+					r.State = &State{Power: "on", AppID: app}
+					if app == id {
+						r.Outcome = "confirmed"
+						return nil
+					}
+				}
+			}
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+		}
+		return nil
+	case "inputs":
+		inputs, err := s.externalInputs(ctx)
+		if err != nil {
+			return err
+		}
+		r.Inputs = inputs
+		r.Outcome = "confirmed"
+		return nil
+	case "input":
+		inputs, err := s.externalInputs(ctx)
+		if err != nil {
+			return err
+		}
+		id, err := matchInput(inputs, cmd.Input)
+		if err != nil {
+			return err
+		}
+		if _, err = s.rpc(ctx, switchInput, map[string]any{"inputId": id}, true); err != nil {
+			return err
+		}
+		r.Outcome = "accepted"
 		return nil
 	case "apps":
 		p, err := s.rpc(ctx, getApps, nil, false)
