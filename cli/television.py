@@ -61,7 +61,7 @@ def help_text(name="NAME"):
   {prefix} off                   switch off the television
   {prefix} launch [APP]          open OttPlay or an administrator-configured app alias
   {prefix} go / start [APP]      wake, wait for the TV, then open that app
-  {prefix} apps                  list applications reported by the television
+  {prefix} apps / app list       list applications reported by the television
   {prefix} app NAME|APP_ID       open any installed application by title or ID
   {prefix} inputs                list external inputs reported by the television
   {prefix} input NAME            switch to an external input (for example hdmi1)
@@ -92,6 +92,8 @@ def parse(api, words):
         return None
     if op in ("status", "on", "off", "launch", "go", "apps", "pair") and not tail:
         return {"action": op}
+    if op in ("app", "apps") and len(tail) == 1 and tail[0].casefold() in ("list", "ls"):
+        return {"action": "apps"}
     if op in ("launch", "go") and len(tail) == 1 and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", tail[0].casefold()):
         return {"action": op, "app": tail[0].casefold()}
     if op in ("channels", "channel", "current") and not tail:
