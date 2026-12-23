@@ -287,6 +287,17 @@ class TelevisionCliTest(unittest.TestCase):
                     code, _, _, _ = self.run_cli(["l", "tv", action], client)
                     self.assertEqual(code, expected_code)
 
+    def test_app_list_is_an_alias_for_apps(self):
+        for words in (["apps"], ["app", "list"], ["app", "ls"]):
+            with self.subTest(words=words):
+                client = self.client()
+                raw = self.reply("", {"device_id": "living", "action": "apps"})[1]
+                client.api.side_effect = None
+                client.api.return_value = 200, raw
+                code, out, err, client = self.run_cli(["l", "tv"] + words, client)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("com.webos.app.browser: Web Browser", out)
+
     def test_logical_error_text_is_sanitized_and_not_retried(self):
         client = self.client()
         client.api.side_effect = None
