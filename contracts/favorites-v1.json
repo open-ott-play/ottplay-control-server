@@ -5,7 +5,12 @@
   "max_title_bytes": 512,
   "max_profile_name_bytes": 256,
   "max_result_bytes": 1048576,
-  "operations": ["list", "add", "play", "remove"],
+  "operations": [
+    "list",
+    "add",
+    "play",
+    "remove"
+  ],
   "errors": [
     "invalid_request",
     "unsupported",
