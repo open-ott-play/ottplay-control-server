@@ -67,6 +67,9 @@ class ReleaseScopeTests(unittest.TestCase):
             "result": "success",
             "outputs": {"run": "false", "reason": "documentation-only"},
         }
+        for always_job in ("agent-config", "attribution"):
+            if always_job in results:
+                results[always_job] = {"result": "success"}
         results["check-2"] = {"result": "success"}
         results["workflow-contracts"] = {"result": "success"}
         gate = next(step["run"] for step in jobs["gate"]["steps"] if "run" in step)
