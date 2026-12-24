@@ -45,12 +45,12 @@
     "entries": [
       {
         "id": "fav-abc123",
-        "name": "Винни-Пух",
+        "name": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445",
         "provider": "m3u",
         "profile_number": 3,
-        "profile_name": "Дом",
+        "profile_name": "\u0414\u043e\u043c",
         "kind": "vod",
-        "title": "Винни-Пух (1969)"
+        "title": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445 (1969)"
       }
     ]
   },
@@ -59,7 +59,7 @@
     "params": {
       "runtime": "page-123",
       "op": "add",
-      "name": "Винни-Пух"
+      "name": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445"
     }
   },
   "add_result": {
@@ -69,12 +69,12 @@
     "state": "ready",
     "entry": {
       "id": "fav-abc123",
-      "name": "Винни-Пух",
+      "name": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445",
       "provider": "m3u",
       "profile_number": 3,
-      "profile_name": "Дом",
+      "profile_name": "\u0414\u043e\u043c",
       "kind": "vod",
-      "title": "Винни-Пух (1969)"
+      "title": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445 (1969)"
     },
     "created": true
   },
@@ -93,12 +93,12 @@
     "state": "dispatched",
     "entry": {
       "id": "fav-abc123",
-      "name": "Винни-Пух",
+      "name": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445",
       "provider": "m3u",
       "profile_number": 3,
-      "profile_name": "Дом",
+      "profile_name": "\u0414\u043e\u043c",
       "kind": "vod",
-      "title": "Винни-Пух (1969)"
+      "title": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445 (1969)"
     },
     "dispatched": true
   },
@@ -117,12 +117,12 @@
     "state": "ready",
     "entry": {
       "id": "fav-abc123",
-      "name": "Винни-Пух",
+      "name": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445",
       "provider": "m3u",
       "profile_number": 3,
-      "profile_name": "Дом",
+      "profile_name": "\u0414\u043e\u043c",
       "kind": "vod",
-      "title": "Винни-Пух (1969)"
+      "title": "\u0412\u0438\u043d\u043d\u0438-\u041f\u0443\u0445 (1969)"
     },
     "removed": true
   },
